@@ -9,6 +9,9 @@ const REQUEST_CALL_TIMEOUT_MS: i32 = 205_000;
 const PRODUCE_TIMEOUT_MS: i32 = 120_000;
 
 const LOOKUP_WAITS_S: [u64; 4] = [0, 2, 4, 8];
+// No lookup starts later than this after the first one. With JOIN_WAIT_S and one more
+// DISCO_TIMEOUT_MS on top, a look ends inside the 130 s rln_module waits on discover.
+const LOOKUP_BUDGET_S: u64 = 70;
 const DISCO_TIMEOUT_MS: i32 = 30_000;
 const NODE_TIMEOUT_MS: i32 = 30_000;
 
@@ -95,6 +98,8 @@ pub enum Discovery {
     Unavailable(String),
     NotJoined,
     NoneAdvertising,
+    /// No lookup answered (each failed, most often by timing out on a slow DHT walk).
+    LookupFailed(String),
     Found(Vec<Candidate>),
 }
 
@@ -109,14 +114,19 @@ impl Discovery {
             Discovery::NoneAdvertising => {
                 format!("no {provider} advertises {scope}/{auth_type}")
             }
+            Discovery::LookupFailed(e) => {
+                format!("no {provider} found for {scope}/{auth_type}: every lookup failed: {e}")
+            }
             Discovery::Found(_) => String::new(),
         }
     }
+    // The code is what a caller branches on. A failed lookup says no more than "nobody
+    // found this time", so it shares none_advertising, the code callers look again on.
     pub fn code(&self) -> Option<&'static str> {
         match self {
             Discovery::Unavailable(_) => Some("unavailable"),
             Discovery::NotJoined => Some("not_joined"),
-            Discovery::NoneAdvertising => Some("none_advertising"),
+            Discovery::NoneAdvertising | Discovery::LookupFailed(_) => Some("none_advertising"),
             Discovery::Found(_) => None,
         }
     }
@@ -186,20 +196,33 @@ fn look(service_id: &str, scope: &str, auth_type: &str) -> (Discovery, usize) {
         Ok(n) => n,
         Err(e) => return (Discovery::Unavailable(e), 0),
     };
+    let first = now_s();
+    let mut failed: Option<String> = None;
+    let mut answered = false;
     for wait in LOOKUP_WAITS_S {
         if wait > 0 {
             sleep_s(wait);
+            if now_s() >= first + LOOKUP_BUDGET_S {
+                break;
+            }
         }
         let reply = match lp::call_node("discoLookup", &json!([service_id, ""]), DISCO_TIMEOUT_MS) {
             Ok(r) => r,
-            Err(e) => return (Discovery::Unavailable(e), peers),
+            Err(e) => {
+                failed = Some(e);
+                continue;
+            }
         };
+        answered = true;
         let found = candidates_in(&reply, service_id, scope, auth_type);
         if !found.is_empty() {
             return (Discovery::Found(found), peers);
         }
     }
-    (Discovery::NoneAdvertising, peers)
+    match failed {
+        Some(e) if !answered => (Discovery::LookupFailed(e), peers),
+        _ => (Discovery::NoneAdvertising, peers),
+    }
 }
 
 pub fn discover<A: ClientAction>(
@@ -211,14 +234,20 @@ pub fn discover<A: ClientAction>(
     let candidates = match &outcome {
         Discovery::Unavailable(_) => return Err(outcome.message(A::PROVIDER, scope, auth_type)),
         Discovery::Found(c) => c.iter().map(Candidate::json).collect::<Vec<_>>(),
-        Discovery::NotJoined | Discovery::NoneAdvertising => Vec::new(),
+        Discovery::NotJoined | Discovery::NoneAdvertising | Discovery::LookupFailed(_) => {
+            Vec::new()
+        }
     };
-    Ok(json!({
+    let mut out = json!({
         "serviceId": A::CODEC,
         "candidates": candidates,
         "joined": outcome != Discovery::NotJoined,
         "peers": peers,
-    }))
+    });
+    if let Discovery::LookupFailed(e) = &outcome {
+        out["lookupError"] = json!(e);
+    }
+    Ok(out)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -701,6 +730,90 @@ mod tests {
         assert_eq!(
             discover::<Toy>(SCOPE, "", &peers()).unwrap_err(),
             "discovery unavailable: createNode: libp2p down"
+        );
+        lp::fake::clear();
+    }
+
+    const TIMED_OUT: &str = "discoLookup: Failed to lookup: timeout";
+
+    // A node with one peer whose lookups answer from `lookups` in turn, the last one
+    // for every later call; an Err lookup takes `fail_s` seconds of the fake clock.
+    fn lookups_in_turn(lookups: Vec<Result<Value, String>>, fail_s: u64) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        lp::fake::install(Box::new(move |_, m, _| match m {
+            "createNode" | "start" | "discoRegisterInterest" => Ok(json!(true)),
+            "connectedPeers" => Ok(json!(["P0"])),
+            "discoLookup" => {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = lookups[at.min(lookups.len() - 1)].clone();
+                if answer.is_err() {
+                    lp::fake::advance(fail_s);
+                }
+                answer
+            }
+            m => Err(format!("unscripted {m}")),
+        }));
+    }
+
+    fn lookups_made() -> usize {
+        lp::fake::methods()
+            .iter()
+            .filter(|m| *m == "discoLookup")
+            .count()
+    }
+
+    #[test]
+    fn a_failed_lookup_is_tried_again_and_ends_as_a_miss() {
+        let t = "peer-any";
+        let look = || lookup(Toy::CODEC, SCOPE, t, &peers());
+        let failed = || Discovery::LookupFailed(TIMED_OUT.into());
+
+        lookups_in_turn(vec![Err(TIMED_OUT.into())], 0);
+        assert_eq!(look(), (failed(), 1));
+        assert_eq!(lookups_made(), LOOKUP_WAITS_S.len());
+        assert_eq!(failed().code(), Some("none_advertising"));
+        assert_eq!(
+            failed().message("provider", SCOPE, t),
+            format!("no provider found for s1/peer-any: every lookup failed: {TIMED_OUT}")
+        );
+
+        // Each lookup times out after 30 s: none starts 70 s or more after the first.
+        lookups_in_turn(vec![Err(TIMED_OUT.into())], 30);
+        assert_eq!(look(), (failed(), 1));
+        assert_eq!(lookups_made(), 3);
+        assert_eq!(now_s(), lp::fake::START_S + 30 + 2 + 30 + 4 + 30 + 8);
+
+        lookups_in_turn(vec![Err(TIMED_OUT.into()), Ok(advertising(&["A"], t))], 30);
+        assert!(matches!(look(), (Discovery::Found(c), 1) if c.len() == 1));
+        assert_eq!(lookups_made(), 2);
+
+        lookups_in_turn(vec![Err(TIMED_OUT.into()), Ok(json!([]))], 0);
+        assert_eq!(look(), (Discovery::NoneAdvertising, 1));
+
+        lookups_in_turn(vec![Err(TIMED_OUT.into())], 0);
+        assert_eq!(
+            discover::<Toy>(SCOPE, t, &peers()).unwrap(),
+            json!({ "serviceId": Toy::CODEC, "candidates": [], "joined": true, "peers": 1,
+                    "lookupError": TIMED_OUT })
+        );
+
+        let peers = peers();
+        let discovering = Route {
+            discover: true,
+            configured: None,
+            spread: 0,
+            bootstrap_peers: &peers,
+        };
+        lookups_in_turn(vec![Err(TIMED_OUT.into())], 0);
+        let f = request(&Toy, &discovering, &req())
+            .unwrap_err()
+            .json("peer");
+        assert_eq!(f["kind"], "no_provider");
+        assert_eq!(f["discovery"], "none_advertising");
+        assert!(
+            f["error"].as_str().unwrap().ends_with(TIMED_OUT),
+            "{}",
+            f["error"]
         );
         lp::fake::clear();
     }

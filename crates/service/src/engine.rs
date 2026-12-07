@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use auth_vector::{AuthType, Verdict, VerifyRegistry, VerifyRequest, VerifyRequestRef};
 use paymaster_lp::{self as lp, b64, b64_decode};
@@ -19,6 +21,7 @@ const READ_TIMEOUT_MS: i32 = 60_000;
 const WRITE_TIMEOUT_MS: i32 = 30_000;
 const MOUNT_TIMEOUT_MS: i32 = 30_000;
 const AUTH_VERIFY_TIMEOUT_MS: i32 = 30_000;
+const MAX_IN_FLIGHT_STREAMS: usize = 32;
 pub const DEFAULT_CONFIRM_BUDGET_S: u64 = 150;
 
 #[derive(Debug)]
@@ -165,7 +168,17 @@ pub struct Engine<S: Service> {
     vectors: VerifyRegistry,
     served: Mutex<Option<Arc<Served<S::Cfg>>>>,
     nullifiers: Mutex<NullifierStore>,
+    executing: Mutex<()>,
+    in_flight: AtomicUsize,
     ads: AdBoard,
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn blob(v: &Value) -> Value {
@@ -201,6 +214,8 @@ impl<S: Service> Engine<S> {
             vectors,
             served: Mutex::new(None),
             nullifiers: Mutex::default(),
+            executing: Mutex::new(()),
+            in_flight: AtomicUsize::new(0),
             ads: AdBoard::default(),
         }
     }
@@ -339,10 +354,14 @@ impl<S: Service> Engine<S> {
         Ok(reply)
     }
 
-    fn worker_loop(&self, mut advertiser: Advertiser) {
+    fn worker_loop(self: Arc<Self>, mut advertiser: Advertiser) {
         loop {
             if let Err(e) = advertiser.tick(&self.ads, S::CODEC) {
                 eprintln!("{} serve: advertisement: {e}", S::NAME);
+            }
+            if self.in_flight.load(Ordering::SeqCst) >= MAX_IN_FLIGHT_STREAMS {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
             }
             let accept = lp::call_libp2p(
                 "protocolAcceptStream",
@@ -363,8 +382,23 @@ impl<S: Service> Engine<S> {
                 .ok()
                 .and_then(|v| v.get("peerId"))
                 .and_then(Value::as_str);
-            if let Err(e) = self.handle_stream(stream_id, peer_id) {
-                eprintln!("{} serve: stream {stream_id}: {e}", S::NAME);
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            let engine = Arc::clone(&self);
+            let peer_owned = peer_id.map(str::to_owned);
+            if let Err(e) = std::thread::Builder::new()
+                .name(format!("{}-stream-{stream_id}", S::NAME))
+                .spawn(move || {
+                    let _guard = InFlightGuard(&engine.in_flight);
+                    if let Err(e) = engine.handle_stream(stream_id, peer_owned.as_deref()) {
+                        eprintln!("{} serve: stream {stream_id}: {e}", S::NAME);
+                    }
+                })
+            {
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                eprintln!("{} serve: spawn stream {stream_id}: {e}", S::NAME);
+                if let Err(e) = self.handle_stream(stream_id, peer_id) {
+                    eprintln!("{} serve: stream {stream_id}: {e}", S::NAME);
+                }
             }
         }
     }
@@ -581,29 +615,45 @@ impl<S: Service> Engine<S> {
                     (Some(want), None) => Some(format!("{tie_prefix}{want}")),
                     _ => None,
                 };
-                for key in std::iter::once(key).chain(tie_key) {
-                    let outcome = lock(&self.nullifiers).reserve(&key);
-                    let refusal = match outcome {
-                        Ok(true) => {
-                            reserved.push(key);
-                            continue;
+                let reserve_err = {
+                    let mut store = lock(&self.nullifiers);
+                    let mut failure = None;
+                    for key in std::iter::once(key).chain(tie_key) {
+                        match store.reserve(&key) {
+                            Ok(true) => reserved.push(key),
+                            Ok(false) => {
+                                failure = Some(Refused(
+                                    Refusal::CredentialUsed,
+                                    format!("credential already used: {base}"),
+                                ));
+                                break;
+                            }
+                            Err(e) => {
+                                failure =
+                                    Some(Refused(Refusal::Store, format!("nullifier store: {e}")));
+                                break;
+                            }
                         }
-                        Ok(false) => Refused(
-                            Refusal::CredentialUsed,
-                            format!("credential already used: {base}"),
-                        ),
-                        Err(e) => Refused(Refusal::Store, format!("nullifier store: {e}")),
-                    };
-                    self.release(&reserved);
+                    }
+                    if failure.is_some() {
+                        for key in &reserved {
+                            let _ = store.release(key);
+                        }
+                    }
+                    failure
+                };
+                if let Some(refusal) = reserve_err {
                     return refusal;
                 }
             }
         }
 
-        match self
-            .service
-            .execute(cfg, &body, &job, served.confirm_budget_s)
-        {
+        let exec_result = {
+            let _exec = lock(&self.executing);
+            self.service
+                .execute(cfg, &body, &job, served.confirm_budget_s)
+        };
+        match exec_result {
             Ok(grant) => Outcome::Granted(grant),
             Err(ExecError::NotSubmitted(why)) => {
                 let store_note = self.release(&reserved);
@@ -1236,6 +1286,58 @@ mod tests {
                 "auth verifier verifier_module: malformed nullifier"
             )
         );
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn settled_and_refused_requests_do_not_wait_behind_an_in_flight_execute() {
+        let store = tmp("concurrent-settled");
+        lp::fake::install(Box::new(|_, m, _| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "aa" })),
+            "submit" => Ok(json!({ "landed": true })),
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let e = vector_engine(&store);
+
+        // First spend "aa" so "done-before" can hit settled() while another execute() is blocked.
+        assert_eq!(grant(&ask(&e, "r0", "t", "first")), json!({ "landed": true }));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let blocker_engine = Arc::clone(&e);
+        let blocker = std::thread::spawn(move || {
+            lp::fake::install(Box::new(move |_, m, _| match m {
+                auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "bb" })),
+                "submit" => {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(json!({ "landed": "slow" }))
+                }
+                m => Err(format!("unscripted {m}")),
+            }));
+            let resp = ask(&blocker_engine, "r1", "t", "slow");
+            lp::fake::clear();
+            resp
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("slow request entered execute()");
+
+        let t0 = Instant::now();
+        assert_eq!(grant(&ask(&e, "r2", "t", "done-before")), "settled");
+        assert_eq!(refusal(&ask(&e, "r3", "t", "other")).0, "credential_used");
+        assert_eq!(refusal(&ask(&e, "r4", "t", "")).0, "invalid");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "fast paths waited {:?}",
+            t0.elapsed()
+        );
+
+        let _ = release_tx.send(());
+        assert_eq!(grant(&blocker.join().unwrap()), json!({ "landed": "slow" }));
         lp::fake::clear();
         let _ = std::fs::remove_file(&store);
     }

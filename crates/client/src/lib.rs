@@ -4,8 +4,8 @@ use paymaster_wire::envelope::{SponsorRequest, SponsorResponse, Status};
 use paymaster_wire::service_data_lists;
 use serde_json::{json, Value};
 
-const REQUEST_TIMEOUT_MS: i64 = 190_000;
-const REQUEST_CALL_TIMEOUT_MS: i32 = 205_000;
+const REQUEST_TIMEOUT_MS: i64 = 350_000;
+const REQUEST_CALL_TIMEOUT_MS: i32 = 370_000;
 const PRODUCE_TIMEOUT_MS: i32 = 120_000;
 
 const LOOKUP_WAITS_S: [u64; 4] = [0, 2, 4, 8];
@@ -318,6 +318,16 @@ impl Ended {
         }
     }
 
+    fn unconfirmed_read(message: String, timeout: bool) -> Self {
+        Ended {
+            kind: Kind::Unconfirmed,
+            message,
+            code: Some(if timeout { "timeout" } else { "read_failed" }.to_owned()),
+            replied: false,
+            next: false,
+        }
+    }
+
     fn broken(message: String) -> Self {
         Ended {
             kind: Kind::Failed,
@@ -327,6 +337,11 @@ impl Ended {
             next: false,
         }
     }
+}
+
+fn is_timeout(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    lower.contains("timeout") || lower.contains("timed out")
 }
 
 fn ask<A: ClientAction, M: AsRef<str>>(
@@ -356,6 +371,16 @@ fn ask<A: ClientAction, M: AsRef<str>>(
                 || e.contains("write failed") =>
         {
             return Err(Ended::unreached(e))
+        }
+        Err(e) if e.contains("read failed") => {
+            let timeout = is_timeout(&e);
+            return Err(Ended::unconfirmed_read(e, timeout));
+        }
+        Err(e) if is_timeout(&e) => {
+            return Err(Ended::unconfirmed_read(
+                format!("{e} (REQUEST_CALL_TIMEOUT_MS={REQUEST_CALL_TIMEOUT_MS}ms)"),
+                true,
+            ));
         }
         Err(e) => return Err(Ended::broken(e)),
     };
@@ -582,6 +607,7 @@ mod tests {
     #[derive(Clone)]
     enum Answer {
         Dial,
+        Error(&'static str),
         Reply(Status, Option<&'static str>, Option<&'static str>),
         Frame(Vec<u8>),
     }
@@ -601,6 +627,7 @@ mod tests {
             "protocolRequest" => {
                 let frame = match &answer {
                     Answer::Dial => return Err("protocolRequest: dial failed".into()),
+                    Answer::Error(e) => return Err((*e).into()),
                     Answer::Frame(f) => f.clone(),
                     Answer::Reply(status, message, code) => SponsorResponse {
                         request_id: "r".into(),
@@ -1124,6 +1151,70 @@ mod tests {
         assert_eq!(f.error, "A: provider granted without a result");
         assert_eq!(f.provider, Some(("A".to_string(), true)));
         assert_eq!(asked(), 1);
+        lp::fake::clear();
+    }
+
+    #[test]
+    fn a_read_failure_after_write_is_unconfirmed_and_stops_without_another_provider() {
+        let peers = peers();
+        let route = Route {
+            discover: true,
+            configured: Some(("G", "/m")),
+            spread: 0,
+            bootstrap_peers: &peers,
+        };
+        let asked = || {
+            lp::fake::methods()
+                .iter()
+                .filter(|m| *m == "protocolRequest")
+                .count()
+        };
+
+        scripted(
+            1,
+            advertising(&["A", "B"], ""),
+            Answer::Error(
+                "protocolRequest: read failed: Failed to read LP from stream: timeout (355000ms limit)",
+            ),
+        );
+        let f = request(&Toy, &route, &req()).unwrap_err();
+        assert_eq!(f.kind, Kind::Unconfirmed);
+        assert_eq!(f.code.as_deref(), Some("timeout"));
+        assert_eq!(f.provider, None);
+        assert_eq!(f.json("peer")["unconfirmed"], json!(true));
+        assert_eq!(f.json("peer")["reason"], json!("timeout"));
+        assert_eq!(asked(), 1, "must not dial B or G after write succeeded");
+
+        scripted(
+            1,
+            advertising(&["A", "B"], ""),
+            Answer::Error("protocolRequest: read failed: stream closed"),
+        );
+        let f = request(&Toy, &route, &req()).unwrap_err();
+        assert_eq!(f.kind, Kind::Unconfirmed);
+        assert_eq!(f.code.as_deref(), Some("read_failed"));
+        assert_eq!(f.json("peer")["unconfirmed"], json!(true));
+        assert_eq!(asked(), 1);
+
+        scripted(
+            1,
+            advertising(&["A", "B"], ""),
+            Answer::Error("protocolRequest: reply channel timed out"),
+        );
+        let f = request(&Toy, &route, &req()).unwrap_err();
+        assert_eq!(f.kind, Kind::Unconfirmed);
+        assert_eq!(f.code.as_deref(), Some("timeout"));
+        assert!(f.error.contains("REQUEST_CALL_TIMEOUT_MS="), "{}", f.error);
+        assert_eq!(asked(), 1);
+
+        scripted(
+            1,
+            advertising(&["A", "B"], ""),
+            Answer::Error("protocolRequest: dial failed: Failed to dial: timeout"),
+        );
+        let f = request(&Toy, &route, &req()).unwrap_err();
+        assert_eq!(f.kind, Kind::NoProvider, "dial timeout never sent the request");
+        assert_eq!(asked(), 3, "tried A, B, and configured G");
         lp::fake::clear();
     }
 

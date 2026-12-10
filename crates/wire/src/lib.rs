@@ -34,7 +34,11 @@ pub fn service_data_lists(data: &[u8], scope: &str, auth_type: &str) -> bool {
         return false;
     };
     let want = pair_digest(scope, auth_type);
-    bytes.chunks_exact(PAIR_DIGEST_LEN).any(|c| c == want)
+    bytes
+        .as_chunks::<PAIR_DIGEST_LEN>()
+        .0
+        .iter()
+        .any(|c| c == &want)
 }
 
 pub fn canonical_account(s: &str) -> Result<String, String> {

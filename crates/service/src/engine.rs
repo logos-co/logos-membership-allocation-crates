@@ -23,6 +23,7 @@ const MOUNT_TIMEOUT_MS: i32 = 30_000;
 const AUTH_VERIFY_TIMEOUT_MS: i32 = 30_000;
 const MAX_IN_FLIGHT_STREAMS: usize = 32;
 pub const DEFAULT_CONFIRM_BUDGET_S: u64 = 150;
+pub const DEFAULT_MAX_EXEC_QUEUE: usize = 4;
 
 #[derive(Debug)]
 pub enum ExecError {
@@ -146,6 +147,7 @@ pub trait Service: Send + Sync + 'static {
 struct Served<C> {
     service: C,
     confirm_budget_s: u64,
+    max_exec_queue: usize,
     auth_verifiers: HashMap<String, (Option<String>, Option<Value>)>,
 }
 
@@ -169,6 +171,7 @@ pub struct Engine<S: Service> {
     served: Mutex<Option<Arc<Served<S::Cfg>>>>,
     nullifiers: Mutex<NullifierStore>,
     executing: Mutex<()>,
+    exec_queued: AtomicUsize,
     in_flight: AtomicUsize,
     ads: AdBoard,
 }
@@ -178,6 +181,19 @@ struct InFlightGuard<'a>(&'a AtomicUsize);
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_claim_slot(counter: &AtomicUsize, limit: usize) -> Option<InFlightGuard<'_>> {
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(InFlightGuard(counter)),
+            Err(observed) => cur = observed,
+        }
     }
 }
 
@@ -215,6 +231,7 @@ impl<S: Service> Engine<S> {
             served: Mutex::new(None),
             nullifiers: Mutex::default(),
             executing: Mutex::new(()),
+            exec_queued: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             ads: AdBoard::default(),
         }
@@ -242,6 +259,16 @@ impl<S: Service> Engine<S> {
                 .as_u64()
                 .filter(|s| *s >= 1)
                 .ok_or("confirmBudgetSec must be a positive integer (seconds)")?,
+        };
+        let max_exec_queue = match a.get("maxQueueDepth") {
+            None | Some(Value::Null) => DEFAULT_MAX_EXEC_QUEUE,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n >= 1 && *n <= MAX_IN_FLIGHT_STREAMS)
+                .ok_or_else(|| {
+                    format!("maxQueueDepth must be an integer between 1 and {MAX_IN_FLIGHT_STREAMS}")
+                })?,
         };
         let advertise_wanted = match a.get("advertise") {
             None | Some(Value::Null) => None,
@@ -318,6 +345,7 @@ impl<S: Service> Engine<S> {
         *lock(&self.served) = Some(Arc::new(Served {
             service: cfg,
             confirm_budget_s,
+            max_exec_queue,
             auth_verifiers,
         }));
 
@@ -513,6 +541,7 @@ impl<S: Service> Engine<S> {
 
         let auth_type = String::from_utf8_lossy(&req.authentication_type);
         let mut reserved: Vec<String> = Vec::new();
+        let mut _queue_slot: Option<InFlightGuard<'_>> = None;
 
         if !served.auth_verifiers.is_empty() {
             let Some((module, verifier_config)) = served.auth_verifiers.get(auth_type.as_ref())
@@ -611,6 +640,13 @@ impl<S: Service> Engine<S> {
                         format!("credential already used: {base}"),
                     );
                 };
+                let Some(slot) = try_claim_slot(&self.exec_queued, served.max_exec_queue) else {
+                    return Outcome::NotSubmitted(format!(
+                        "allocator busy: execution queue full ({} in flight); try again later",
+                        served.max_exec_queue
+                    ));
+                };
+                _queue_slot = Some(slot);
                 let tie_key = match (spend.tie, tied) {
                     (Some(want), None) => Some(format!("{tie_prefix}{want}")),
                     _ => None,
@@ -646,6 +682,16 @@ impl<S: Service> Engine<S> {
                     return refusal;
                 }
             }
+        }
+
+        if _queue_slot.is_none() {
+            let Some(slot) = try_claim_slot(&self.exec_queued, served.max_exec_queue) else {
+                return Outcome::NotSubmitted(format!(
+                    "allocator busy: execution queue full ({} in flight); try again later",
+                    served.max_exec_queue
+                ));
+            };
+            _queue_slot = Some(slot);
         }
 
         let exec_result = {
@@ -1338,6 +1384,80 @@ mod tests {
 
         let _ = release_tx.send(());
         assert_eq!(grant(&blocker.join().unwrap()), json!({ "landed": "slow" }));
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn full_execution_queue_returns_not_submitted_without_spending_nullifier() {
+        let store = tmp("queue-full");
+        lp::fake::install(Box::new(|_, m, _| match m {
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let e = Arc::new(Engine::new(Toy));
+        let mut state = ServeState::default();
+        let _ = e.serve(
+            &mut state,
+            &json!({
+                "scope": SCOPE,
+                "maxQueueDepth": 1,
+                "authVerifiers": { "t": { "module": "ver" } },
+                "consumedNullifiersPath": store,
+            })
+            .to_string(),
+        );
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let blocker_engine = Arc::clone(&e);
+        let blocker = std::thread::spawn(move || {
+            lp::fake::install(Box::new(move |_, m, _| match m {
+                auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "n1" })),
+                "submit" => {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(json!({ "landed": "first" }))
+                }
+                m => Err(format!("unscripted {m}")),
+            }));
+            let resp = ask(&blocker_engine, "r1", "t", "slow");
+            lp::fake::clear();
+            resp
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first request entered execute()");
+
+        // While the 1-slot queue is occupied, a second fresh request fails fast with
+        // Status::NotSubmitted and must NOT spend its nullifier ("n2").
+        lp::fake::install(Box::new(|_, m, _| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "n2" })),
+            "submit" => Ok(json!({ "landed": "second" })),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let t0 = Instant::now();
+        let busy_resp = ask(&e, "r2", "t", "burst");
+        assert_eq!(busy_resp.status, Status::NotSubmitted);
+        assert!(
+            busy_resp
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("queue full")),
+            "unexpected busy message: {:?}",
+            busy_resp.message
+        );
+        assert!(t0.elapsed() < Duration::from_secs(1));
+
+        let _ = release_tx.send(());
+        assert_eq!(grant(&blocker.join().unwrap()), json!({ "landed": "first" }));
+
+        // Once the queue drains, "n2" succeeds cleanly because its nullifier was never spent.
+        assert_eq!(
+            grant(&ask(&e, "r3", "t", "burst")),
+            json!({ "landed": "second" })
+        );
         lp::fake::clear();
         let _ = std::fs::remove_file(&store);
     }

@@ -116,13 +116,18 @@ unsafe impl Send for ClientHandle {}
 
 static CLIENTS: Mutex<Option<HashMap<String, ClientHandle>>> = Mutex::new(None);
 static OWNER: OnceLock<ThreadId> = OnceLock::new();
+static ORIGIN: OnceLock<String> = OnceLock::new();
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub fn origin() -> &'static str {
+    ORIGIN.get().map(String::as_str).unwrap_or("core")
+}
+
 fn create_client(target: &str) -> bool {
-    let (Ok(t), Ok(o)) = (CString::new(target), CString::new("core")) else {
+    let (Ok(t), Ok(o)) = (CString::new(target), CString::new(origin())) else {
         return false;
     };
     // SAFETY: `t` and `o` are NUL-terminated and outlive the call, which borrows
@@ -146,6 +151,14 @@ pub fn init(targets: &[&str]) {
     for t in targets {
         create_client(t);
     }
+}
+
+pub fn init_as(origin_name: &str, targets: &[&str]) {
+    let trimmed = origin_name.trim();
+    if !trimmed.is_empty() {
+        let _ = ORIGIN.set(trimmed.to_owned());
+    }
+    init(targets);
 }
 
 fn on_owner_thread() -> bool {
@@ -618,5 +631,14 @@ mod tests {
 
         let reformatted = format!("{method}: {}", err_message(&coded("invalid_args")));
         assert!(!is_failed(&kind_of(&reformatted)("x".to_string())));
+    }
+
+    #[test]
+    fn init_as_records_module_origin() {
+        init_as("membership_allocation_module", &[]);
+        assert_eq!(origin(), "membership_allocation_module");
+        // Subsequent init_as calls preserve the first-set origin.
+        init_as("other_module", &[]);
+        assert_eq!(origin(), "membership_allocation_module");
     }
 }

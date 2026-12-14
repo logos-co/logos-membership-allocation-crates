@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use auth_vector::{AuthType, Verdict, VerifyRegistry, VerifyRequest, VerifyRequestRef};
 use paymaster_lp::{self as lp, b64, b64_decode};
@@ -19,7 +21,9 @@ const READ_TIMEOUT_MS: i32 = 60_000;
 const WRITE_TIMEOUT_MS: i32 = 30_000;
 const MOUNT_TIMEOUT_MS: i32 = 30_000;
 const AUTH_VERIFY_TIMEOUT_MS: i32 = 30_000;
+const MAX_IN_FLIGHT_STREAMS: usize = 32;
 pub const DEFAULT_CONFIRM_BUDGET_S: u64 = 150;
+pub const DEFAULT_MAX_EXEC_QUEUE: usize = 4;
 
 #[derive(Debug)]
 pub enum ExecError {
@@ -143,6 +147,7 @@ pub trait Service: Send + Sync + 'static {
 struct Served<C> {
     service: C,
     confirm_budget_s: u64,
+    max_exec_queue: usize,
     auth_verifiers: HashMap<String, (Option<String>, Option<Value>)>,
 }
 
@@ -165,7 +170,31 @@ pub struct Engine<S: Service> {
     vectors: VerifyRegistry,
     served: Mutex<Option<Arc<Served<S::Cfg>>>>,
     nullifiers: Mutex<NullifierStore>,
+    executing: Mutex<()>,
+    exec_queued: AtomicUsize,
+    in_flight: AtomicUsize,
     ads: AdBoard,
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_claim_slot(counter: &AtomicUsize, limit: usize) -> Option<InFlightGuard<'_>> {
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(InFlightGuard(counter)),
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 fn blob(v: &Value) -> Value {
@@ -201,6 +230,9 @@ impl<S: Service> Engine<S> {
             vectors,
             served: Mutex::new(None),
             nullifiers: Mutex::default(),
+            executing: Mutex::new(()),
+            exec_queued: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
             ads: AdBoard::default(),
         }
     }
@@ -227,6 +259,16 @@ impl<S: Service> Engine<S> {
                 .as_u64()
                 .filter(|s| *s >= 1)
                 .ok_or("confirmBudgetSec must be a positive integer (seconds)")?,
+        };
+        let max_exec_queue = match a.get("maxQueueDepth") {
+            None | Some(Value::Null) => DEFAULT_MAX_EXEC_QUEUE,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n >= 1 && *n <= MAX_IN_FLIGHT_STREAMS)
+                .ok_or_else(|| {
+                    format!("maxQueueDepth must be an integer between 1 and {MAX_IN_FLIGHT_STREAMS}")
+                })?,
         };
         let advertise_wanted = match a.get("advertise") {
             None | Some(Value::Null) => None,
@@ -303,6 +345,7 @@ impl<S: Service> Engine<S> {
         *lock(&self.served) = Some(Arc::new(Served {
             service: cfg,
             confirm_budget_s,
+            max_exec_queue,
             auth_verifiers,
         }));
 
@@ -339,10 +382,14 @@ impl<S: Service> Engine<S> {
         Ok(reply)
     }
 
-    fn worker_loop(&self, mut advertiser: Advertiser) {
+    fn worker_loop(self: Arc<Self>, mut advertiser: Advertiser) {
         loop {
             if let Err(e) = advertiser.tick(&self.ads, S::CODEC) {
                 eprintln!("{} serve: advertisement: {e}", S::NAME);
+            }
+            if self.in_flight.load(Ordering::SeqCst) >= MAX_IN_FLIGHT_STREAMS {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
             }
             let accept = lp::call_libp2p(
                 "protocolAcceptStream",
@@ -363,8 +410,23 @@ impl<S: Service> Engine<S> {
                 .ok()
                 .and_then(|v| v.get("peerId"))
                 .and_then(Value::as_str);
-            if let Err(e) = self.handle_stream(stream_id, peer_id) {
-                eprintln!("{} serve: stream {stream_id}: {e}", S::NAME);
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            let engine = Arc::clone(&self);
+            let peer_owned = peer_id.map(str::to_owned);
+            if let Err(e) = std::thread::Builder::new()
+                .name(format!("{}-stream-{stream_id}", S::NAME))
+                .spawn(move || {
+                    let _guard = InFlightGuard(&engine.in_flight);
+                    if let Err(e) = engine.handle_stream(stream_id, peer_owned.as_deref()) {
+                        eprintln!("{} serve: stream {stream_id}: {e}", S::NAME);
+                    }
+                })
+            {
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                eprintln!("{} serve: spawn stream {stream_id}: {e}", S::NAME);
+                if let Err(e) = self.handle_stream(stream_id, peer_id) {
+                    eprintln!("{} serve: stream {stream_id}: {e}", S::NAME);
+                }
             }
         }
     }
@@ -479,6 +541,7 @@ impl<S: Service> Engine<S> {
 
         let auth_type = String::from_utf8_lossy(&req.authentication_type);
         let mut reserved: Vec<String> = Vec::new();
+        let mut _queue_slot: Option<InFlightGuard<'_>> = None;
 
         if !served.auth_verifiers.is_empty() {
             let Some((module, verifier_config)) = served.auth_verifiers.get(auth_type.as_ref())
@@ -577,33 +640,66 @@ impl<S: Service> Engine<S> {
                         format!("credential already used: {base}"),
                     );
                 };
+                let Some(slot) = try_claim_slot(&self.exec_queued, served.max_exec_queue) else {
+                    return Outcome::NotSubmitted(format!(
+                        "allocator busy: execution queue full ({} in flight); try again later",
+                        served.max_exec_queue
+                    ));
+                };
+                _queue_slot = Some(slot);
                 let tie_key = match (spend.tie, tied) {
                     (Some(want), None) => Some(format!("{tie_prefix}{want}")),
                     _ => None,
                 };
-                for key in std::iter::once(key).chain(tie_key) {
-                    let outcome = lock(&self.nullifiers).reserve(&key);
-                    let refusal = match outcome {
-                        Ok(true) => {
-                            reserved.push(key);
-                            continue;
+                let reserve_err = {
+                    let mut store = lock(&self.nullifiers);
+                    let mut failure = None;
+                    for key in std::iter::once(key).chain(tie_key) {
+                        match store.reserve(&key) {
+                            Ok(true) => reserved.push(key),
+                            Ok(false) => {
+                                failure = Some(Refused(
+                                    Refusal::CredentialUsed,
+                                    format!("credential already used: {base}"),
+                                ));
+                                break;
+                            }
+                            Err(e) => {
+                                failure =
+                                    Some(Refused(Refusal::Store, format!("nullifier store: {e}")));
+                                break;
+                            }
                         }
-                        Ok(false) => Refused(
-                            Refusal::CredentialUsed,
-                            format!("credential already used: {base}"),
-                        ),
-                        Err(e) => Refused(Refusal::Store, format!("nullifier store: {e}")),
-                    };
-                    self.release(&reserved);
+                    }
+                    if failure.is_some() {
+                        for key in &reserved {
+                            let _ = store.release(key);
+                        }
+                    }
+                    failure
+                };
+                if let Some(refusal) = reserve_err {
                     return refusal;
                 }
             }
         }
 
-        match self
-            .service
-            .execute(cfg, &body, &job, served.confirm_budget_s)
-        {
+        if _queue_slot.is_none() {
+            let Some(slot) = try_claim_slot(&self.exec_queued, served.max_exec_queue) else {
+                return Outcome::NotSubmitted(format!(
+                    "allocator busy: execution queue full ({} in flight); try again later",
+                    served.max_exec_queue
+                ));
+            };
+            _queue_slot = Some(slot);
+        }
+
+        let exec_result = {
+            let _exec = lock(&self.executing);
+            self.service
+                .execute(cfg, &body, &job, served.confirm_budget_s)
+        };
+        match exec_result {
             Ok(grant) => Outcome::Granted(grant),
             Err(ExecError::NotSubmitted(why)) => {
                 let store_note = self.release(&reserved);
@@ -1235,6 +1331,132 @@ mod tests {
                 "verifier",
                 "auth verifier verifier_module: malformed nullifier"
             )
+        );
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn settled_and_refused_requests_do_not_wait_behind_an_in_flight_execute() {
+        let store = tmp("concurrent-settled");
+        lp::fake::install(Box::new(|_, m, _| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "aa" })),
+            "submit" => Ok(json!({ "landed": true })),
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let e = vector_engine(&store);
+
+        // First spend "aa" so "done-before" can hit settled() while another execute() is blocked.
+        assert_eq!(grant(&ask(&e, "r0", "t", "first")), json!({ "landed": true }));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let blocker_engine = Arc::clone(&e);
+        let blocker = std::thread::spawn(move || {
+            lp::fake::install(Box::new(move |_, m, _| match m {
+                auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "bb" })),
+                "submit" => {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(json!({ "landed": "slow" }))
+                }
+                m => Err(format!("unscripted {m}")),
+            }));
+            let resp = ask(&blocker_engine, "r1", "t", "slow");
+            lp::fake::clear();
+            resp
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("slow request entered execute()");
+
+        let t0 = Instant::now();
+        assert_eq!(grant(&ask(&e, "r2", "t", "done-before")), "settled");
+        assert_eq!(refusal(&ask(&e, "r3", "t", "other")).0, "credential_used");
+        assert_eq!(refusal(&ask(&e, "r4", "t", "")).0, "invalid");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "fast paths waited {:?}",
+            t0.elapsed()
+        );
+
+        let _ = release_tx.send(());
+        assert_eq!(grant(&blocker.join().unwrap()), json!({ "landed": "slow" }));
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn full_execution_queue_returns_not_submitted_without_spending_nullifier() {
+        let store = tmp("queue-full");
+        lp::fake::install(Box::new(|_, m, _| match m {
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let e = Arc::new(Engine::new(Toy));
+        let mut state = ServeState::default();
+        let _ = e.serve(
+            &mut state,
+            &json!({
+                "scope": SCOPE,
+                "maxQueueDepth": 1,
+                "authVerifiers": { "t": { "module": "ver" } },
+                "consumedNullifiersPath": store,
+            })
+            .to_string(),
+        );
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let blocker_engine = Arc::clone(&e);
+        let blocker = std::thread::spawn(move || {
+            lp::fake::install(Box::new(move |_, m, _| match m {
+                auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "n1" })),
+                "submit" => {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(json!({ "landed": "first" }))
+                }
+                m => Err(format!("unscripted {m}")),
+            }));
+            let resp = ask(&blocker_engine, "r1", "t", "slow");
+            lp::fake::clear();
+            resp
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first request entered execute()");
+
+        // While the 1-slot queue is occupied, a second fresh request fails fast with
+        // Status::NotSubmitted and must NOT spend its nullifier ("n2").
+        lp::fake::install(Box::new(|_, m, _| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "n2" })),
+            "submit" => Ok(json!({ "landed": "second" })),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let t0 = Instant::now();
+        let busy_resp = ask(&e, "r2", "t", "burst");
+        assert_eq!(busy_resp.status, Status::NotSubmitted);
+        assert!(
+            busy_resp
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("queue full")),
+            "unexpected busy message: {:?}",
+            busy_resp.message
+        );
+        assert!(t0.elapsed() < Duration::from_secs(1));
+
+        let _ = release_tx.send(());
+        assert_eq!(grant(&blocker.join().unwrap()), json!({ "landed": "first" }));
+
+        // Once the queue drains, "n2" succeeds cleanly because its nullifier was never spent.
+        assert_eq!(
+            grant(&ask(&e, "r3", "t", "burst")),
+            json!({ "landed": "second" })
         );
         lp::fake::clear();
         let _ = std::fs::remove_file(&store);

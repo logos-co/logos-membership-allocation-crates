@@ -1,5 +1,7 @@
+use std::time::Duration;
+
 use auth_vector::ProduceRequestRef;
-use paymaster_lp::{self as lp, b64, b64_decode, now_s, sleep_s};
+use paymaster_lp::{self as lp, b64, b64_decode, now_ms, sleep_ms};
 use paymaster_wire::envelope::{SponsorRequest, SponsorResponse, Status};
 use paymaster_wire::service_data_lists;
 use serde_json::{json, Value};
@@ -8,16 +10,98 @@ const REQUEST_TIMEOUT_MS: i64 = 350_000;
 const REQUEST_CALL_TIMEOUT_MS: i32 = 370_000;
 const PRODUCE_TIMEOUT_MS: i32 = 120_000;
 
-const LOOKUP_WAITS_S: [u64; 4] = [0, 2, 4, 8];
-// No lookup starts later than this after the first one. With JOIN_WAIT_S and one more
-// DISCO_TIMEOUT_MS on top, a look ends inside the 130 s rln_module waits on discover.
-const LOOKUP_BUDGET_S: u64 = 70;
 const DISCO_TIMEOUT_MS: i32 = 30_000;
 const NODE_TIMEOUT_MS: i32 = 30_000;
+const PEERS_TIMEOUT_MS: i32 = 10_000;
 
 pub const JOIN_WAIT_S: u64 = 20;
 
+/// How a look for providers spends its time: it waits up to `join_wait_ms` for an outbound
+/// peer, asking every `join_poll_ms`; then it looks up after each of `lookup_waits_ms` in
+/// turn (each wait counted from the end of the lookup before), none starting
+/// `lookup_budget_ms` or more after the first, each waiting at most `lookup_timeout_ms`.
+#[derive(Clone, Copy, Debug)]
+pub struct Schedule {
+    pub join_wait_ms: u64,
+    pub join_poll_ms: u64,
+    pub lookup_waits_ms: &'static [u64],
+    pub lookup_budget_ms: u64,
+    pub lookup_timeout_ms: i32,
+}
+
+/// The allocator's schedule, the one `lookup`, `discover` and `request` keep. With the
+/// join wait and one more lookup timeout on top of its budget, a look ends inside the 130 s
+/// rln_module waits on discover.
+pub const ALLOCATOR_SCHEDULE: Schedule = Schedule {
+    join_wait_ms: JOIN_WAIT_S * 1000,
+    join_poll_ms: 1_000,
+    lookup_waits_ms: &[0, 2_000, 4_000, 8_000],
+    lookup_budget_ms: 70_000,
+    lookup_timeout_ms: DISCO_TIMEOUT_MS,
+};
+
 pub const NO_BOOTSTRAP_PEER: &str = "no bootstrap peer to look for a provider through";
+
+/// The instant, in ms on `paymaster_lp`'s clock, by which a piece of work must be over: no
+/// node call of it starts at or after it, and each waits at most the time left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deadline {
+    pub at_ms: u64,
+}
+
+impl Deadline {
+    pub fn after(wait: Duration) -> Self {
+        let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        Deadline {
+            at_ms: now_ms().saturating_add(wait),
+        }
+    }
+
+    pub fn left_ms(self) -> u64 {
+        self.at_ms.saturating_sub(now_ms())
+    }
+
+    pub fn passed(self) -> bool {
+        self.left_ms() == 0
+    }
+
+    /// The deadline `numerator / denominator` of the time left from now, at most this one.
+    pub fn share(self, numerator: u64, denominator: u64) -> Self {
+        let now = now_ms();
+        let left = u128::from(self.at_ms.saturating_sub(now));
+        let part = left * u128::from(numerator.min(denominator)) / u128::from(denominator.max(1));
+        Deadline {
+            at_ms: now + u64::try_from(part).unwrap_or(0),
+        }
+    }
+
+    /// `timeout_ms` cut to the time left; an error naming `method` once the time is up.
+    pub fn cap(self, method: &str, timeout_ms: i32) -> Result<i32, String> {
+        match self.left_ms() {
+            0 => Err(format!("{method}: {TIME_UP}")),
+            left => Ok(timeout_ms.min(i32::try_from(left).unwrap_or(i32::MAX))),
+        }
+    }
+}
+
+/// What a node call refused by its deadline fails with, after the method's name.
+pub const TIME_UP: &str = "not started, the time is up";
+
+fn cap(method: &str, timeout_ms: i32, deadline: Option<Deadline>) -> Result<i32, String> {
+    match deadline {
+        Some(d) => d.cap(method, timeout_ms),
+        None => Ok(timeout_ms),
+    }
+}
+
+fn call_node_by(
+    method: &str,
+    args: &Value,
+    timeout_ms: i32,
+    deadline: Option<Deadline>,
+) -> Result<Value, String> {
+    lp::call_node(method, args, cap(method, timeout_ms, deadline)?)
+}
 
 pub trait ClientAction {
     const CODEC: &'static str;
@@ -26,14 +110,29 @@ pub trait ClientAction {
     fn grant(&self, result: &[u8], peer_id: &str) -> Result<Value, String>;
 }
 
-fn wait_joined() -> Result<usize, String> {
-    let deadline = now_s() + JOIN_WAIT_S;
+// An outbound peer count, 0 when none came within the schedule's join wait or before the
+// deadline.
+fn wait_joined(schedule: &Schedule, deadline: Option<Deadline>) -> Result<usize, String> {
+    let mut until = now_ms() + schedule.join_wait_ms;
+    if let Some(d) = deadline {
+        until = until.min(d.at_ms);
+    }
     loop {
-        let n = lp::node_outbound_peers()?;
-        if n > 0 || now_s() >= deadline {
+        let n = match deadline {
+            None => lp::node_outbound_peers()?,
+            Some(d) => match d.cap("connectedPeers", PEERS_TIMEOUT_MS) {
+                Ok(wait) => lp::node_outbound_peers_within(wait)?,
+                Err(_) => return Ok(0),
+            },
+        };
+        let now = now_ms();
+        if n > 0 || now >= until {
             return Ok(n);
         }
-        sleep_s(1);
+        sleep_ms(match deadline {
+            Some(_) => schedule.join_poll_ms.min(until - now),
+            None => schedule.join_poll_ms,
+        });
     }
 }
 
@@ -46,6 +145,25 @@ pub struct Candidate {
 impl Candidate {
     pub fn json(&self) -> Value {
         json!({ "peerId": self.peer_id, "addrs": self.addrs })
+    }
+
+    /// The inverse of `json`: a non-empty `peerId` and a non-empty `addrs` array of
+    /// non-empty strings.
+    pub fn from_json(v: &Value) -> Option<Candidate> {
+        let peer_id = v.get("peerId")?.as_str()?.trim();
+        let addrs = v
+            .get("addrs")?
+            .as_array()?
+            .iter()
+            .map(|a| a.as_str().map(str::trim).filter(|a| !a.is_empty()))
+            .collect::<Option<Vec<_>>>()?;
+        if peer_id.is_empty() || addrs.is_empty() {
+            return None;
+        }
+        Some(Candidate {
+            peer_id: peer_id.to_owned(),
+            addrs: addrs.into_iter().map(str::to_owned).collect(),
+        })
     }
 }
 
@@ -152,13 +270,23 @@ pub fn node_config(bootstrap_peers: &[String]) -> Result<Value, String> {
 }
 
 pub fn bring_node_up(bootstrap_peers: &[String]) -> Result<(), String> {
+    node_up(bootstrap_peers, None)
+}
+
+/// `bring_node_up` held to `deadline`.
+pub fn bring_node_up_by(bootstrap_peers: &[String], deadline: Deadline) -> Result<(), String> {
+    node_up(bootstrap_peers, Some(deadline))
+}
+
+fn node_up(bootstrap_peers: &[String], deadline: Option<Deadline>) -> Result<(), String> {
     let config = node_config(bootstrap_peers)?;
-    match lp::call_node("createNode", &json!([config.to_string()]), NODE_TIMEOUT_MS) {
+    let create = json!([config.to_string()]);
+    match call_node_by("createNode", &create, NODE_TIMEOUT_MS, deadline) {
         Ok(_) => {}
         Err(e) if e.contains("already created") => {}
         Err(e) => return Err(e),
     }
-    match lp::call_node("start", &json!([]), NODE_TIMEOUT_MS) {
+    match call_node_by("start", &json!([]), NODE_TIMEOUT_MS, deadline) {
         Err(e) if !e.to_lowercase().contains("timeout") => Err(e),
         _ => Ok(()),
     }
@@ -184,29 +312,67 @@ pub fn lookup(
 }
 
 fn look(service_id: &str, scope: &str, auth_type: &str) -> (Discovery, usize) {
-    if let Err(e) = lp::call_node(
-        "discoRegisterInterest",
-        &json!([service_id]),
-        DISCO_TIMEOUT_MS,
-    ) {
+    look_with(service_id, scope, auth_type, &ALLOCATOR_SCHEDULE, None)
+}
+
+/// The providers advertising `(scope, auth_type)` under `service_id`, looked for on a node
+/// that is up (`bring_node_up_by`) as `schedule` says, held to `deadline`. A look the
+/// deadline cut short before any lookup answered is `LookupFailed`, its error ending in
+/// `TIME_UP` or the lookup's own timeout.
+pub fn look_by(
+    service_id: &str,
+    scope: &str,
+    auth_type: &str,
+    schedule: &Schedule,
+    deadline: Deadline,
+) -> (Discovery, usize) {
+    look_with(service_id, scope, auth_type, schedule, Some(deadline))
+}
+
+fn look_with(
+    service_id: &str,
+    scope: &str,
+    auth_type: &str,
+    schedule: &Schedule,
+    deadline: Option<Deadline>,
+) -> (Discovery, usize) {
+    let register = "discoRegisterInterest";
+    let register_wait = match cap(register, DISCO_TIMEOUT_MS, deadline) {
+        Ok(wait) => wait,
+        Err(e) => return (Discovery::LookupFailed(e), 0),
+    };
+    if let Err(e) = lp::call_node(register, &json!([service_id]), register_wait) {
         return (Discovery::Unavailable(e), 0);
     }
-    let peers = match wait_joined() {
+    if let Err(e) = cap("connectedPeers", PEERS_TIMEOUT_MS, deadline) {
+        return (Discovery::LookupFailed(e), 0);
+    }
+    let peers = match wait_joined(schedule, deadline) {
         Ok(0) => return (Discovery::NotJoined, 0),
         Ok(n) => n,
         Err(e) => return (Discovery::Unavailable(e), 0),
     };
-    let first = now_s();
+    let first = now_ms();
     let mut failed: Option<String> = None;
     let mut answered = false;
-    for wait in LOOKUP_WAITS_S {
+    for &wait in schedule.lookup_waits_ms {
         if wait > 0 {
-            sleep_s(wait);
-            if now_s() >= first + LOOKUP_BUDGET_S {
+            if deadline.is_some_and(|d| now_ms() + wait >= d.at_ms) {
+                break;
+            }
+            sleep_ms(wait);
+            if now_ms() >= first + schedule.lookup_budget_ms {
                 break;
             }
         }
-        let reply = match lp::call_node("discoLookup", &json!([service_id, ""]), DISCO_TIMEOUT_MS) {
+        let wait = match cap("discoLookup", schedule.lookup_timeout_ms, deadline) {
+            Ok(wait) => wait,
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        };
+        let reply = match lp::call_node("discoLookup", &json!([service_id, ""]), wait) {
             Ok(r) => r,
             Err(e) => {
                 failed = Some(e);
@@ -468,6 +634,9 @@ pub struct Route<'a> {
     pub configured: Option<(&'a str, &'a str)>,
     pub spread: usize,
     pub bootstrap_peers: &'a [String],
+    /// Candidates the caller found by a `discover` for the same scope and auth type: with
+    /// `discover`, asked in place of a new lookup, as found ones are.
+    pub found: Option<&'a [Candidate]>,
 }
 
 pub fn request<A: ClientAction>(
@@ -482,9 +651,11 @@ pub fn request<A: ClientAction>(
     let mut discovery = None;
     let node = node_for_discovery(route.bootstrap_peers);
     if let (true, Some(scope)) = (route.discover, req.scope.as_deref()) {
-        let outcome = match &node {
-            Ok(()) => look(A::CODEC, scope, &auth_type).0,
-            Err(e) => Discovery::Unavailable(e.clone()),
+        let outcome = match (&node, route.found) {
+            (Ok(()), Some([])) => Discovery::NoneAdvertising,
+            (Ok(()), Some(found)) => Discovery::Found(found.to_vec()),
+            (Ok(()), None) => look(A::CODEC, scope, &auth_type).0,
+            (Err(e), _) => Discovery::Unavailable(e.clone()),
         };
         match outcome {
             Discovery::Found(mut found) => {
@@ -577,6 +748,7 @@ pub fn request<A: ClientAction>(
 
 #[cfg(test)]
 mod tests {
+    use paymaster_lp::now_s;
     use paymaster_wire::service_data;
 
     use super::*;
@@ -722,12 +894,9 @@ mod tests {
                 .iter()
                 .filter(|m| *m == "discoLookup")
                 .count(),
-            LOOKUP_WAITS_S.len()
+            ALLOCATOR_SCHEDULE.lookup_waits_ms.len()
         );
-        assert_eq!(
-            now_s(),
-            lp::fake::START_S + LOOKUP_WAITS_S.iter().sum::<u64>()
-        );
+        assert_eq!(now_s(), lp::fake::START_S + 2 + 4 + 8);
 
         scripted(1, advertising(&["A"], t), granted());
         assert_eq!(
@@ -758,6 +927,65 @@ mod tests {
             discover::<Toy>(SCOPE, "", &peers()).unwrap_err(),
             "discovery unavailable: createNode: libp2p down"
         );
+        lp::fake::clear();
+    }
+
+    #[test]
+    fn the_allocator_look_keeps_its_waits() {
+        scripted(2, json!([]), granted());
+        assert_eq!(
+            lookup(Toy::CODEC, SCOPE, "", &peers()),
+            (Discovery::NoneAdvertising, 2)
+        );
+        let waits: Vec<(String, i32)> = lp::fake::methods()
+            .into_iter()
+            .zip(lp::fake::timeouts())
+            .collect();
+        let at = |m: &str, w: i32| (m.to_owned(), w);
+        assert_eq!(
+            waits,
+            [
+                at("createNode", 30_000),
+                at("start", 30_000),
+                at("discoRegisterInterest", 30_000),
+                at("connectedPeers", 10_000),
+                at("discoLookup", 30_000),
+                at("discoLookup", 30_000),
+                at("discoLookup", 30_000),
+                at("discoLookup", 30_000),
+            ]
+        );
+        lp::fake::clear();
+    }
+
+    #[test]
+    fn a_deadline_cuts_waits_and_refuses_calls_at_it() {
+        scripted(1, json!([]), granted());
+        let d = Deadline::after(Duration::from_millis(5_000));
+        assert_eq!(d.at_ms, lp::fake::START_S * 1000 + 5_000);
+        assert_eq!(d.cap("m", 30_000), Ok(5_000));
+        assert_eq!(d.cap("m", 1_000), Ok(1_000));
+        assert_eq!(d.share(1, 2).left_ms(), 2_500);
+        assert_eq!(d.share(3, 4).left_ms(), 3_750);
+        assert_eq!(d.share(5, 4), d);
+        lp::fake::advance_ms(4_000);
+        assert_eq!(d.share(1, 2).left_ms(), 500);
+        assert!(!d.passed());
+        lp::fake::advance_ms(1_000);
+        assert!(d.passed());
+        assert_eq!(d.cap("m", 30_000), Err(format!("m: {TIME_UP}")));
+        assert_eq!(
+            bring_node_up_by(&peers(), d),
+            Err(format!("createNode: {TIME_UP}"))
+        );
+        assert_eq!(
+            look_by(Toy::CODEC, SCOPE, "", &ALLOCATOR_SCHEDULE, d),
+            (
+                Discovery::LookupFailed(format!("discoRegisterInterest: {TIME_UP}")),
+                0
+            )
+        );
+        assert!(lp::fake::calls().is_empty());
         lp::fake::clear();
     }
 
@@ -797,7 +1025,7 @@ mod tests {
 
         lookups_in_turn(vec![Err(TIMED_OUT.into())], 0);
         assert_eq!(look(), (failed(), 1));
-        assert_eq!(lookups_made(), LOOKUP_WAITS_S.len());
+        assert_eq!(lookups_made(), 4);
         assert_eq!(failed().code(), Some("none_advertising"));
         assert_eq!(
             failed().message("provider", SCOPE, t),
@@ -830,6 +1058,7 @@ mod tests {
             configured: None,
             spread: 0,
             bootstrap_peers: &peers,
+            found: None,
         };
         lookups_in_turn(vec![Err(TIMED_OUT.into())], 0);
         let f = request(&Toy, &discovering, &req())
@@ -954,6 +1183,7 @@ mod tests {
             configured: Some(("G", "/m")),
             spread: 0,
             bootstrap_peers: &peers,
+            found: None,
         };
         lp::fake::install(Box::new(|_, method, _| match method {
             "createNode" | "start" => Ok(json!(true)),
@@ -981,6 +1211,7 @@ mod tests {
             configured: None,
             spread: 0,
             bootstrap_peers: &peers,
+            found: None,
         };
         lp::fake::install(Box::new(|_, method, _| match method {
             "createNode" => Err("createNode: bad transport".into()),
@@ -1001,6 +1232,7 @@ mod tests {
             configured,
             spread: 1,
             bootstrap_peers: &peers,
+            found: None,
         };
         let asked = || {
             lp::fake::calls()
@@ -1095,6 +1327,7 @@ mod tests {
             configured: Some(("G", "/m")),
             spread: 0,
             bootstrap_peers: &[],
+            found: None,
         };
         assert_eq!(
             request(&Toy, &direct, &req()).unwrap(),
@@ -1105,6 +1338,88 @@ mod tests {
     }
 
     #[test]
+    fn candidates_the_caller_found_are_asked_without_a_lookup() {
+        let peers = peers();
+        let found = [
+            Candidate {
+                peer_id: "A".into(),
+                addrs: vec!["/ip4/127.0.0.1/tcp/1".into()],
+            },
+            Candidate {
+                peer_id: "B".into(),
+                addrs: vec!["/ip4/127.0.0.1/tcp/2".into()],
+            },
+        ];
+        let route = |configured, found| Route {
+            discover: true,
+            configured,
+            spread: 1,
+            bootstrap_peers: &peers,
+            found,
+        };
+        let asked = || {
+            lp::fake::calls()
+                .into_iter()
+                .filter(|(m, _)| m == "protocolRequest")
+                .map(|(_, a)| {
+                    let args: Value = serde_json::from_str(a[0].as_str().unwrap()).unwrap();
+                    format!("{} {}", args["peerId"], args["multiaddrs"])
+                })
+                .collect::<Vec<_>>()
+        };
+
+        scripted(1, advertising(&["X"], ""), granted());
+        assert_eq!(
+            request(&Toy, &route(None, Some(&found)), &req()).unwrap(),
+            json!({ "by": "B", "got": "ok", "discovered": true })
+        );
+        assert_eq!(
+            lp::fake::methods(),
+            ["createNode", "start", "protocolRequest"]
+        );
+
+        scripted(1, advertising(&["X"], ""), Answer::Dial);
+        let f = request(&Toy, &route(Some(("G", "/m")), Some(&found)), &req()).unwrap_err();
+        assert_eq!(
+            asked(),
+            [
+                r#""B" ["/ip4/127.0.0.1/tcp/2"]"#,
+                r#""A" ["/ip4/127.0.0.1/tcp/1"]"#,
+                r#""G" ["/m"]"#
+            ]
+        );
+        assert_eq!(f.json("peer")["kind"], "no_provider");
+        assert_eq!(f.json("peer")["discovery"], Value::Null);
+
+        scripted(1, advertising(&["X"], ""), granted());
+        let f = request(&Toy, &route(None, Some(&[])), &req()).unwrap_err();
+        assert_eq!(f.json("peer")["kind"], "no_provider");
+        assert_eq!(f.json("peer")["discovery"], "none_advertising");
+        assert_eq!(lp::fake::methods(), ["createNode", "start"]);
+        lp::fake::clear();
+    }
+
+    #[test]
+    fn a_candidate_reads_back_from_its_json() {
+        let c = Candidate {
+            peer_id: "A".into(),
+            addrs: vec!["/m1".into(), "/m2".into()],
+        };
+        assert_eq!(Candidate::from_json(&c.json()), Some(c));
+        for bad in [
+            json!("A"),
+            json!({ "addrs": ["/m"] }),
+            json!({ "peerId": " ", "addrs": ["/m"] }),
+            json!({ "peerId": "A" }),
+            json!({ "peerId": "A", "addrs": [] }),
+            json!({ "peerId": "A", "addrs": ["/m", 7] }),
+            json!({ "peerId": "A", "addrs": [""] }),
+        ] {
+            assert_eq!(Candidate::from_json(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn a_reply_that_cannot_be_used_stops_without_another_provider() {
         let peers = peers();
         let route = Route {
@@ -1112,6 +1427,7 @@ mod tests {
             configured: Some(("G", "/m")),
             spread: 0,
             bootstrap_peers: &peers,
+            found: None,
         };
         let asked = || {
             lp::fake::methods()
@@ -1162,6 +1478,7 @@ mod tests {
             configured: Some(("G", "/m")),
             spread: 0,
             bootstrap_peers: &peers,
+            found: None,
         };
         let asked = || {
             lp::fake::methods()

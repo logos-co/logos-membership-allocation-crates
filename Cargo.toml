@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/action", "crates/lp", "crates/wire", "crates/service", "crates/client", "crates/auth-vector", "crates/auth-vectors", "crates/pow-claim", "crates/zksign-light", "crates/keycard-attest", "crates/keycard-client"]
+members = ["crates/action", "crates/lp", "crates/wire", "crates/service", "crates/client", "crates/auth-vector", "crates/auth-vectors", "crates/pow-claim", "crates/zksign-light", "crates/keycard-attest", "crates/keycard-client", "crates/zone-query"]
 
 [workspace.lints.rust]
 unused_lifetimes = "warn"

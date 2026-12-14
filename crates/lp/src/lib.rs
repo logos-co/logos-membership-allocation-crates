@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -117,6 +118,7 @@ unsafe impl Send for ClientHandle {}
 static CLIENTS: Mutex<Option<HashMap<String, ClientHandle>>> = Mutex::new(None);
 static OWNER: OnceLock<ThreadId> = OnceLock::new();
 static ORIGIN: OnceLock<String> = OnceLock::new();
+static ANY_THREAD: AtomicBool = AtomicBool::new(false);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -142,10 +144,14 @@ fn create_client(target: &str) -> bool {
     }
     lock(&CLIENTS)
         .get_or_insert_with(HashMap::new)
-        .insert(target.to_string(), ClientHandle(raw));
+        .entry(target.to_string())
+        .or_insert(ClientHandle(raw));
     true
 }
 
+/// For a module whose calls run on the Qt main thread (`concurrency` single, the default).
+/// Clients are opened only on the thread that calls this: a worker opening one would wait
+/// for the main thread, which may be waiting for that worker.
 pub fn init(targets: &[&str]) {
     let _ = OWNER.set(std::thread::current().id());
     for t in targets {
@@ -161,10 +167,30 @@ pub fn init_as(origin_name: &str, targets: &[&str]) {
     init(targets);
 }
 
+/// `init` for a module whose metadata declares `"concurrency": "multi"`: its calls run on
+/// worker threads, never on the Qt main thread, so a client may be opened from any thread.
+/// `lp_client_create` (logos-protocol 0.9.0) builds a Qt-affine client on the main thread
+/// and returns once it has.
+pub fn init_concurrent(targets: &[&str]) {
+    ANY_THREAD.store(true, Ordering::SeqCst);
+    init(targets);
+}
+
+/// Combined `init_concurrent` + `init_as` for `"concurrency": "multi"` modules that identify
+/// themselves on outbound `lp_client_create_from` calls.
+pub fn init_concurrent_as(origin_name: &str, targets: &[&str]) {
+    ANY_THREAD.store(true, Ordering::SeqCst);
+    init_as(origin_name, targets);
+}
+
 fn on_owner_thread() -> bool {
     OWNER
         .get()
         .is_some_and(|id| *id == std::thread::current().id())
+}
+
+fn may_open_here() -> bool {
+    ANY_THREAD.load(Ordering::SeqCst) || on_owner_thread()
 }
 
 pub fn ensure_client(target: &str) -> Result<(), String> {
@@ -175,7 +201,7 @@ pub fn ensure_client(target: &str) -> Result<(), String> {
     if cached_client(target).is_some() {
         return Ok(());
     }
-    if !on_owner_thread() {
+    if !may_open_here() {
         return Err(format!(
             "cannot open lp client for {target} off the owner thread"
         ));
@@ -197,7 +223,7 @@ fn client_ptr(target: &str) -> Option<*mut ffi::LpClient> {
     if let Some(client) = cached_client(target) {
         return Some(client);
     }
-    if on_owner_thread() {
+    if may_open_here() {
         create_client(target);
     }
     cached_client(target)
@@ -297,7 +323,7 @@ pub fn call_json_classified(
     timeout_ms: i32,
 ) -> Result<Value, CallError> {
     #[cfg(any(test, feature = "test-fake"))]
-    if let Some(r) = fake::intercept(target, method, args) {
+    if let Some(r) = fake::intercept(target, method, args, timeout_ms) {
         return r.map_err(|payload| kind_of(&payload)(payload));
     }
     let client = client_ptr(target)
@@ -462,11 +488,11 @@ pub fn call_module_json_classified(
 pub const PEER_DIRECTION_OUTBOUND: i64 = 1;
 const PEERS_TIMEOUT_MS: i32 = 10_000;
 
-fn outbound_peers_through(call: NodeCall) -> Result<usize, String> {
+fn outbound_peers_through(call: NodeCall, timeout_ms: i32) -> Result<usize, String> {
     let v = call(
         "connectedPeers",
         &serde_json::json!([PEER_DIRECTION_OUTBOUND]),
-        PEERS_TIMEOUT_MS,
+        timeout_ms,
     )?;
     v.as_array()
         .map(Vec::len)
@@ -474,30 +500,43 @@ fn outbound_peers_through(call: NodeCall) -> Result<usize, String> {
 }
 
 pub fn outbound_peers() -> Result<usize, String> {
-    outbound_peers_through(call_libp2p)
+    outbound_peers_through(call_libp2p, PEERS_TIMEOUT_MS)
 }
 
 pub fn node_outbound_peers() -> Result<usize, String> {
-    outbound_peers_through(call_node)
+    outbound_peers_through(call_node, PEERS_TIMEOUT_MS)
+}
+
+/// `node_outbound_peers`, waiting at most `timeout_ms` instead of its own 10 s.
+pub fn node_outbound_peers_within(timeout_ms: i32) -> Result<usize, String> {
+    outbound_peers_through(call_node, timeout_ms.min(PEERS_TIMEOUT_MS))
 }
 
 pub fn now_s() -> u64 {
+    now_ms() / 1000
+}
+
+pub fn now_ms() -> u64 {
     #[cfg(any(test, feature = "test-fake"))]
-    if let Some(t) = fake::now() {
+    if let Some(t) = fake::now_ms() {
         return t;
     }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
 pub fn sleep_s(s: u64) {
+    sleep_ms(s.saturating_mul(1000));
+}
+
+pub fn sleep_ms(ms: u64) {
     #[cfg(any(test, feature = "test-fake"))]
-    if fake::advance(s) {
+    if fake::advance_ms(ms) {
         return;
     }
-    std::thread::sleep(Duration::from_secs(s));
+    std::thread::sleep(Duration::from_millis(ms));
 }
 
 #[cfg(any(test, feature = "test-fake"))]
@@ -513,7 +552,9 @@ pub mod fake {
     struct State {
         handler: Option<Handler>,
         calls: Vec<(String, Value)>,
-        now: u64,
+        // The wait each call of `calls` was given, in ms.
+        timeouts: Vec<i32>,
+        now_ms: u64,
     }
 
     thread_local! {
@@ -525,7 +566,8 @@ pub mod fake {
             *f.borrow_mut() = Some(State {
                 handler: Some(handler),
                 calls: Vec::new(),
-                now: START_S,
+                timeouts: Vec::new(),
+                now_ms: START_S * 1000,
             })
         });
     }
@@ -547,18 +589,33 @@ pub mod fake {
         calls().into_iter().map(|(m, _)| m).collect()
     }
 
+    /// The wait each call of `calls` was given, in ms. A handler reads its own call's as the
+    /// last one.
+    pub fn timeouts() -> Vec<i32> {
+        FAKE.with(|f| {
+            f.borrow()
+                .as_ref()
+                .map(|s| s.timeouts.clone())
+                .unwrap_or_default()
+        })
+    }
+
     pub(super) fn installed() -> bool {
         FAKE.with(|f| f.borrow().is_some())
     }
 
-    pub(super) fn now() -> Option<u64> {
-        FAKE.with(|f| f.borrow().as_ref().map(|s| s.now))
+    pub(super) fn now_ms() -> Option<u64> {
+        FAKE.with(|f| f.borrow().as_ref().map(|s| s.now_ms))
     }
 
     pub fn advance(s: u64) -> bool {
+        advance_ms(s.saturating_mul(1000))
+    }
+
+    pub fn advance_ms(ms: u64) -> bool {
         FAKE.with(|f| match f.borrow_mut().as_mut() {
             Some(st) => {
-                st.now += s;
+                st.now_ms += ms;
                 true
             }
             None => false,
@@ -569,11 +626,13 @@ pub mod fake {
         target: &str,
         method: &str,
         args: &Value,
+        timeout_ms: i32,
     ) -> Option<Result<Value, String>> {
         let handler = FAKE.with(|f| {
             let mut g = f.borrow_mut();
             let st = g.as_mut()?;
             st.calls.push((method.to_string(), args.clone()));
+            st.timeouts.push(timeout_ms);
             st.handler.take()
         })?;
         let r = handler(target, method, args);
@@ -592,6 +651,26 @@ mod tests {
 
     fn is_failed(e: &CallError) -> bool {
         matches!(e, CallError::Failed(_))
+    }
+
+    // The only test that sets ANY_THREAD: the flag is process-wide.
+    #[test]
+    fn a_concurrent_module_opens_clients_from_any_thread() {
+        let from_worker = || {
+            std::thread::spawn(|| ensure_client("auth_module"))
+                .join()
+                .unwrap()
+                .unwrap_err()
+        };
+        let before = from_worker();
+        assert!(before.contains("off the owner thread"), "{before}");
+
+        init_concurrent(&[]);
+        let after = from_worker();
+        assert!(
+            after.starts_with("lp_client_create failed for auth_module"),
+            "{after}"
+        );
     }
 
     #[test]

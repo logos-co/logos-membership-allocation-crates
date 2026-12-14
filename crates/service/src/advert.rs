@@ -171,14 +171,24 @@ pub(crate) mod tests {
 
     const SID: &str = "/test/service/1.0.0";
 
+    /// A libp2p node with `peers()` outbound peers that refuses `mountProtocol`.
     pub(crate) fn scripted_libp2p(peers: impl Fn() -> usize + Send + 'static) {
+        libp2p_refusing(&["mountProtocol"], peers);
+    }
+
+    /// A libp2p node with `peers()` outbound peers that mounts, signs records and places
+    /// advertisements, and refuses each of `refused` with "refused in test".
+    pub(crate) fn libp2p_refusing(
+        refused: &'static [&'static str],
+        peers: impl Fn() -> usize + Send + 'static,
+    ) {
         lp::fake::install(Box::new(move |_, method, _| match method {
+            m if refused.contains(&m) => Err("refused in test".into()),
             "connectedPeers" => Ok(json!((0..peers())
                 .map(|i| format!("P{i}"))
                 .collect::<Vec<_>>())),
             "createXpr" => Ok(json!({ "success": true, "value": "XPRB64", "error": "" })),
-            "discoStartAdvertising" | "discoStopAdvertising" => Ok(json!(true)),
-            "mountProtocol" => Err("refused in test".into()),
+            "discoStartAdvertising" | "discoStopAdvertising" | "mountProtocol" => Ok(json!(true)),
             m => Err(format!("unscripted {m}")),
         }));
     }

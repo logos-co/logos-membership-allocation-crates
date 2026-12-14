@@ -2,24 +2,18 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use auth_vector::{AuthType, Verdict, VerifyRegistry, VerifyRequest, VerifyRequestRef};
-use paymaster_lp::{self as lp, b64, b64_decode};
+use paymaster_lp as lp;
 use paymaster_wire::envelope::{SponsorRequest, SponsorResponse, Status};
 use paymaster_wire::service_data;
 use serde_json::{json, Value};
 
 use crate::advert::{served_pairs, AdBoard, AdSpec, Advertiser};
+use crate::live::{advertise_args, go_live, worker_loop, ServeState};
 use crate::lock;
 use crate::nullifiers::NullifierStore;
 
-const ACCEPT_TIMEOUT_MS: i32 = 2_000;
-const ACCEPT_IDLE: &str = "timeout waiting for inbound stream";
-const ACCEPT_CALL_MARGIN_MS: i32 = 3_000;
-const READ_TIMEOUT_MS: i32 = 60_000;
-const WRITE_TIMEOUT_MS: i32 = 30_000;
-const MOUNT_TIMEOUT_MS: i32 = 30_000;
 const AUTH_VERIFY_TIMEOUT_MS: i32 = 30_000;
 const MAX_IN_FLIGHT_STREAMS: usize = 32;
 pub const DEFAULT_CONFIRM_BUDGET_S: u64 = 150;
@@ -151,20 +145,6 @@ struct Served<C> {
     auth_verifiers: HashMap<String, (Option<String>, Option<Value>)>,
 }
 
-pub struct ServeState {
-    mounted: bool,
-    advertiser: Option<Advertiser>,
-}
-
-impl Default for ServeState {
-    fn default() -> Self {
-        ServeState {
-            mounted: false,
-            advertiser: Some(Advertiser::default()),
-        }
-    }
-}
-
 pub struct Engine<S: Service> {
     service: S,
     vectors: VerifyRegistry,
@@ -172,7 +152,6 @@ pub struct Engine<S: Service> {
     nullifiers: Mutex<NullifierStore>,
     executing: Mutex<()>,
     exec_queued: AtomicUsize,
-    in_flight: AtomicUsize,
     ads: AdBoard,
 }
 
@@ -195,10 +174,6 @@ fn try_claim_slot(counter: &AtomicUsize, limit: usize) -> Option<InFlightGuard<'
             Err(observed) => cur = observed,
         }
     }
-}
-
-fn blob(v: &Value) -> Value {
-    json!([v.to_string()])
 }
 
 enum Outcome<G> {
@@ -232,7 +207,6 @@ impl<S: Service> Engine<S> {
             nullifiers: Mutex::default(),
             executing: Mutex::new(()),
             exec_queued: AtomicUsize::new(0),
-            in_flight: AtomicUsize::new(0),
             ads: AdBoard::default(),
         }
     }
@@ -270,22 +244,7 @@ impl<S: Service> Engine<S> {
                     format!("maxQueueDepth must be an integer between 1 and {MAX_IN_FLIGHT_STREAMS}")
                 })?,
         };
-        let advertise_wanted = match a.get("advertise") {
-            None | Some(Value::Null) => None,
-            Some(Value::Bool(b)) => Some(*b),
-            Some(_) => return Err("advertise must be a boolean".into()),
-        };
-        let advertise_addrs = match a.get("advertiseAddrs") {
-            None | Some(Value::Null) => None,
-            Some(Value::Array(items)) => Some(
-                items
-                    .iter()
-                    .map(|v| v.as_str().map(str::to_owned))
-                    .collect::<Option<Vec<String>>>()
-                    .ok_or("advertiseAddrs must be an array of multiaddr strings")?,
-            ),
-            Some(_) => return Err("advertiseAddrs must be an array of multiaddr strings".into()),
-        };
+        let (advertise_wanted, advertise_addrs) = advertise_args(&a)?;
 
         let mut auth_verifiers: HashMap<String, (Option<String>, Option<Value>)> = HashMap::new();
         match a.get_mut("authVerifiers").map(Value::take) {
@@ -359,113 +318,32 @@ impl<S: Service> Engine<S> {
             data,
             addrs: advertise_addrs,
         });
-        let Some(advertiser) = state.advertiser.as_mut() else {
-            if *lock(&self.ads.placed) == wanted {
-                reply["advertised"] = json!(wanted.is_some());
-            } else {
-                reply["advertisePending"] = json!(true);
-            }
-            *lock(&self.ads.wanted) = wanted;
-            return Ok(reply);
-        };
-        *lock(&self.ads.wanted) = wanted;
-        advertiser.first(&self.ads, S::CODEC, &mut reply, advertise_wanted)?;
-        if !state.mounted {
-            lp::call_libp2p("mountProtocol", &json!([S::CODEC]), MOUNT_TIMEOUT_MS)
-                .map_err(|e| format!("mountProtocol: {e}"))?;
-            state.mounted = true;
-        }
-        if let Some(advertiser) = state.advertiser.take() {
+        if let Some(advertiser) = go_live(
+            state,
+            &self.ads,
+            S::CODEC,
+            wanted,
+            advertise_wanted,
+            &mut reply,
+        )? {
             let engine = Arc::clone(self);
             std::thread::spawn(move || engine.worker_loop(advertiser));
         }
         Ok(reply)
     }
 
-    fn worker_loop(self: Arc<Self>, mut advertiser: Advertiser) {
-        loop {
-            if let Err(e) = advertiser.tick(&self.ads, S::CODEC) {
-                eprintln!("{} serve: advertisement: {e}", S::NAME);
-            }
-            if self.in_flight.load(Ordering::SeqCst) >= MAX_IN_FLIGHT_STREAMS {
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-            let accept = lp::call_libp2p(
-                "protocolAcceptStream",
-                &blob(&json!({ "proto": S::CODEC, "timeoutMs": ACCEPT_TIMEOUT_MS })),
-                ACCEPT_TIMEOUT_MS + ACCEPT_CALL_MARGIN_MS,
-            );
-            let stream_id = match &accept {
-                Ok(v) => v.get("streamId").and_then(Value::as_u64),
-                Err(e) if e.contains(ACCEPT_IDLE) => continue,
-                Err(_) => None,
-            };
-            let Some(stream_id) = stream_id else {
-                eprintln!("{} serve: accept had no streamId: {accept:?}", S::NAME);
-                continue;
-            };
-            let peer_id = accept
-                .as_ref()
-                .ok()
-                .and_then(|v| v.get("peerId"))
-                .and_then(Value::as_str);
-            self.in_flight.fetch_add(1, Ordering::SeqCst);
-            let engine = Arc::clone(&self);
-            let peer_owned = peer_id.map(str::to_owned);
-            if let Err(e) = std::thread::Builder::new()
-                .name(format!("{}-stream-{stream_id}", S::NAME))
-                .spawn(move || {
-                    let _guard = InFlightGuard(&engine.in_flight);
-                    if let Err(e) = engine.handle_stream(stream_id, peer_owned.as_deref()) {
-                        eprintln!("{} serve: stream {stream_id}: {e}", S::NAME);
-                    }
-                })
-            {
-                self.in_flight.fetch_sub(1, Ordering::SeqCst);
-                eprintln!("{} serve: spawn stream {stream_id}: {e}", S::NAME);
-                if let Err(e) = self.handle_stream(stream_id, peer_id) {
-                    eprintln!("{} serve: stream {stream_id}: {e}", S::NAME);
-                }
-            }
-        }
-    }
-
-    fn handle_stream(&self, stream_id: u64, peer_id: Option<&str>) -> Result<(), String> {
-        let release = || {
-            let _ = lp::call_libp2p(
-                "streamReleaseJson",
-                &blob(&json!({ "streamId": stream_id })),
-                10_000,
-            );
-        };
-        let req_bytes = (|| -> Result<Vec<u8>, String> {
-            let read = lp::call_libp2p(
-                "streamReadLpJson",
-                &blob(&json!({
-                    "streamId": stream_id,
-                    "maxSize": S::MAX_REQUEST_BYTES,
-                    "timeoutMs": READ_TIMEOUT_MS,
-                })),
-                READ_TIMEOUT_MS + 10_000,
-            )?;
-            let data_b64 = read
-                .get("dataB64")
-                .and_then(Value::as_str)
-                .ok_or("streamReadLpJson: no dataB64")?;
-            b64_decode(data_b64)
-        })()
-        .inspect_err(|_| release())?;
-
-        let resp = self.handle_request(&req_bytes, peer_id);
-
-        let _ = lp::call_libp2p(
-            "streamWriteLpJson",
-            &blob(&json!({ "streamId": stream_id, "dataB64": b64(&resp) })),
-            WRITE_TIMEOUT_MS + 10_000,
+    fn worker_loop(self: Arc<Self>, advertiser: Advertiser) {
+        let engine = Arc::clone(&self);
+        let handler: crate::live::Handler =
+            Arc::new(move |req, peer_id| engine.handle_request(req, peer_id));
+        worker_loop(
+            S::NAME,
+            S::CODEC,
+            S::MAX_REQUEST_BYTES,
+            &self.ads,
+            advertiser,
+            &handler,
         );
-        release();
-        Ok(())
     }
 
     fn release(&self, keys: &[String]) -> String {
@@ -716,7 +594,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::advert::tests::{ad_calls, placed, scripted_libp2p, spec};
+    use crate::advert::tests::{ad_calls, libp2p_refusing, placed, scripted_libp2p, spec};
 
     const SCOPE: &str = "s1";
 
@@ -871,14 +749,23 @@ mod tests {
 
     #[test]
     fn advertise_addrs_place_a_record_signed_for_them() {
-        scripted_libp2p(|| 1);
         let addrs = ["/ip4/203.0.113.7/tcp/4001"];
+        scripted_libp2p(|| 1);
         let e = serve(
             &engine(),
             &json!({ "scope": SCOPE, "advertiseAddrs": addrs }),
         )
         .unwrap_err();
         assert_eq!(e, "mountProtocol: refused in test");
+        assert_eq!(lp::fake::methods(), ["mountProtocol"]);
+
+        libp2p_refusing(&["discoStartAdvertising"], || 1);
+        let e = serve(
+            &engine(),
+            &json!({ "scope": SCOPE, "advertise": true, "advertiseAddrs": addrs }),
+        )
+        .unwrap_err();
+        assert_eq!(e, "advertise: discoStartAdvertising: refused in test");
         let data = service_data(&[(SCOPE, "")]).unwrap();
         let b64url = base64::Engine::encode(
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,
@@ -887,6 +774,7 @@ mod tests {
         assert_eq!(
             ad_calls(),
             [
+                ("mountProtocol".to_string(), json!([Toy::CODEC])),
                 (
                     "createXpr".to_string(),
                     json!([addrs, { Toy::CODEC: { "_bytes": b64url } }, lp::fake::START_S])
@@ -895,17 +783,24 @@ mod tests {
                     "discoStartAdvertising".to_string(),
                     json!([Toy::CODEC, data, "XPRB64"])
                 ),
-                ("mountProtocol".to_string(), json!([Toy::CODEC])),
             ]
         );
-        assert_eq!(lp::fake::methods()[0], "connectedPeers");
+        assert_eq!(
+            lp::fake::methods(),
+            [
+                "mountProtocol",
+                "connectedPeers",
+                "createXpr",
+                "discoStartAdvertising"
+            ]
+        );
         let e = serve(&engine(), &json!({ "scope": SCOPE, "advertiseAddrs": [7] })).unwrap_err();
         assert!(e.contains("advertiseAddrs must be an array"), "got: {e}");
 
-        scripted_libp2p(|| 1);
-        let _ = serve(&engine(), &json!({ "scope": SCOPE }));
+        libp2p_refusing(&["discoStartAdvertising"], || 1);
+        let _ = serve(&engine(), &json!({ "scope": SCOPE, "advertise": true }));
         assert_eq!(
-            ad_calls()[0],
+            ad_calls()[1],
             (
                 "discoStartAdvertising".to_string(),
                 json!([Toy::CODEC, data, ""])

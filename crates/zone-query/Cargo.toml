@@ -1,0 +1,27 @@
+[package]
+name = "rln_zone_query"
+version = "0.1.0"
+edition = "2021"
+description = "The RLN zone query protocol /logos/rln/zone-query/1.0.0: wire codec, the request handler over a ZoneSource, the zone's HTTP JSON API as a source (feature `http`), the node's query (feature `client`) and the libp2p service (feature `server`)"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["client", "server", "http"]
+client = ["dep:paymaster_client", "dep:paymaster_lp"]
+http = ["dep:ureq"]
+server = ["http", "dep:paymaster_service"]
+
+[dependencies]
+paymaster_wire = { path = "../wire" }
+serde_json = "1"
+hex = "0.4"
+paymaster_client = { path = "../client", optional = true }
+paymaster_lp = { path = "../lp", optional = true }
+paymaster_service = { path = "../service", optional = true }
+ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
+
+[dev-dependencies]
+paymaster_lp = { path = "../lp", features = ["test-fake"] }
+
+[lints]
+workspace = true

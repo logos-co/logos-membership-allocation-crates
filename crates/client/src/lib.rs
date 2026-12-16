@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use auth_vector::ProduceRequestRef;
 use paymaster_lp::{self as lp, b64, b64_decode, now_ms, sleep_ms};
-use paymaster_wire::envelope::{SponsorRequest, SponsorResponse, Status};
+use paymaster_wire::envelope::{Certainty, SponsorRequest, SponsorResponse, Status};
 use paymaster_wire::service_data_lists;
 use serde_json::{json, Value};
 
@@ -443,11 +443,20 @@ pub struct Failure {
     pub provider: Option<(String, bool)>,
     pub code: Option<String>,
     pub discovery: Option<&'static str>,
+    pub certainty: Certainty,
+    pub retryable: Option<bool>,
 }
 
 impl Failure {
     pub fn json(&self, peer_key: &str) -> Value {
-        let mut out = json!({ "kind": self.kind.as_str(), "error": self.error });
+        let mut out = json!({
+            "kind": self.kind.as_str(),
+            "error": self.error,
+            "certainty": self.certainty.as_str(),
+        });
+        if let Some(retryable) = self.retryable {
+            out["retryable"] = json!(retryable);
+        }
         if let Some((peer, discovered)) = &self.provider {
             out[peer_key] = json!(peer);
             out["discovered"] = json!(discovered);
@@ -469,6 +478,8 @@ struct Ended {
     kind: Kind,
     message: String,
     code: Option<String>,
+    certainty: Certainty,
+    retryable: Option<bool>,
     replied: bool,
     next: bool,
 }
@@ -479,6 +490,8 @@ impl Ended {
             kind: Kind::NoProvider,
             message,
             code: None,
+            certainty: Certainty::DefinitelyNotSubmitted,
+            retryable: Some(true),
             replied: false,
             next: true,
         }
@@ -489,6 +502,8 @@ impl Ended {
             kind: Kind::Unconfirmed,
             message,
             code: Some(if timeout { "timeout" } else { "read_failed" }.to_owned()),
+            certainty: Certainty::OutcomeUnknown,
+            retryable: Some(true),
             replied: false,
             next: false,
         }
@@ -499,6 +514,8 @@ impl Ended {
             kind: Kind::Failed,
             message,
             code: None,
+            certainty: Certainty::DefinitelyNotSubmitted,
+            retryable: Some(false),
             replied: false,
             next: false,
         }
@@ -562,24 +579,61 @@ fn ask<A: ClientAction, M: AsRef<str>>(
             A::PROVIDER
         )));
     }
-    let replied = |kind: Kind, next: bool, message: Option<String>, code: Option<String>| Ended {
+    let replied = |kind: Kind,
+                   next: bool,
+                   certainty: Certainty,
+                   retryable: Option<bool>,
+                   message: Option<String>,
+                   code: Option<String>| Ended {
         kind,
         message: message.unwrap_or_else(|| format!("{} gave no reason", A::PROVIDER)),
         code,
+        certainty,
+        retryable,
         replied: true,
         next,
     };
     match resp.status {
         Status::Granted => {
-            let unusable = |why: String| replied(Kind::Failed, false, Some(why), None);
+            let unusable = |why: String| {
+                replied(
+                    Kind::Failed,
+                    false,
+                    Certainty::DefinitelyNotSubmitted,
+                    Some(false),
+                    Some(why),
+                    None,
+                )
+            };
             let result = resp
                 .result
                 .ok_or_else(|| unusable(format!("{} granted without a result", A::PROVIDER)))?;
             action.grant(&result, peer_id).map_err(unusable)
         }
-        Status::Refused => Err(replied(Kind::Refused, true, resp.message, resp.code)),
-        Status::NotSubmitted => Err(replied(Kind::NotSubmitted, true, resp.message, None)),
-        Status::Unconfirmed => Err(replied(Kind::Unconfirmed, false, resp.message, None)),
+        Status::Refused => Err(replied(
+            Kind::Refused,
+            true,
+            Certainty::DefinitelyNotSubmitted,
+            Some(resp.retryable.unwrap_or(false)),
+            resp.message,
+            resp.code,
+        )),
+        Status::NotSubmitted => Err(replied(
+            Kind::NotSubmitted,
+            true,
+            Certainty::DefinitelyNotSubmitted,
+            resp.retryable,
+            resp.message,
+            None,
+        )),
+        Status::Unconfirmed => Err(replied(
+            Kind::Unconfirmed,
+            false,
+            Certainty::OutcomeUnknown,
+            Some(resp.retryable.unwrap_or(true)),
+            resp.message,
+            None,
+        )),
     }
 }
 
@@ -678,6 +732,8 @@ pub fn request<A: ClientAction>(
                                 provider: ended.replied.then_some((c.peer_id, true)),
                                 code: ended.code,
                                 discovery: None,
+                                certainty: ended.certainty,
+                                retryable: ended.retryable,
                             });
                         }
                     }
@@ -703,6 +759,8 @@ pub fn request<A: ClientAction>(
                 provider: None,
                 code: None,
                 discovery,
+                certainty: Certainty::DefinitelyNotSubmitted,
+                retryable: Some(discovery != Some("unavailable")),
             });
         }
         return match ask(action, peer_id, &[multiaddr], req, &request_b64) {
@@ -720,6 +778,8 @@ pub fn request<A: ClientAction>(
                 provider: ended.replied.then(|| (peer_id.to_owned(), false)),
                 code: ended.code,
                 discovery: discovery.filter(|_| ended.kind == Kind::NoProvider),
+                certainty: ended.certainty,
+                retryable: ended.retryable,
             }),
         };
     }
@@ -735,6 +795,8 @@ pub fn request<A: ClientAction>(
             provider: Some((peer, true)),
             code: ended.code,
             discovery: None,
+            certainty: ended.certainty,
+            retryable: ended.retryable,
         },
         None => Failure {
             kind: Kind::NoProvider,
@@ -742,6 +804,8 @@ pub fn request<A: ClientAction>(
             provider: None,
             code: None,
             discovery,
+            certainty: Certainty::DefinitelyNotSubmitted,
+            retryable: Some(discovery != Some("unavailable")),
         },
     })
 }
@@ -807,6 +871,7 @@ mod tests {
                         message: message.map(str::to_owned),
                         result: (*status == Status::Granted).then(|| b"ok".to_vec()),
                         code: code.map(str::to_owned),
+                        retryable: None,
                     }
                     .encode(),
                 };
@@ -1193,6 +1258,7 @@ mod tests {
                 message: None,
                 result: Some(b"ok".to_vec()),
                 code: None,
+                retryable: None,
             }
             .encode()) })),
             m => Err(format!("unscripted {m}")),
@@ -1266,6 +1332,8 @@ mod tests {
                 "error": "denied; before that: B: denied; A: denied",
                 "peer": "G",
                 "discovered": false,
+                "certainty": "not_submitted",
+                "retryable": false,
             })
         );
 
@@ -1283,6 +1351,7 @@ mod tests {
                 "error": "no provider granted and none is configured: B: no funds; A: no funds",
                 "peer": "A",
                 "discovered": true,
+                "certainty": "not_submitted",
             })
         );
 
@@ -1301,6 +1370,8 @@ mod tests {
                 "peer": "B",
                 "discovered": true,
                 "unconfirmed": true,
+                "certainty": "unknown",
+                "retryable": true,
             })
         );
 
@@ -1311,6 +1382,8 @@ mod tests {
             json!({
                 "kind": "no_provider",
                 "error": "no provider granted and none is configured: A: protocolRequest: dial failed",
+                "certainty": "not_submitted",
+                "retryable": true,
             })
         );
         scripted(1, json!([]), granted());
@@ -1442,6 +1515,7 @@ mod tests {
             message: None,
             result: Some(b"ok".to_vec()),
             code: None,
+            retryable: None,
         };
         for frame in [vec![0xff], other.encode()] {
             scripted(1, advertising(&["A", "B"], ""), Answer::Frame(frame));
@@ -1456,6 +1530,7 @@ mod tests {
             message: None,
             result: None,
             code: None,
+            retryable: None,
         };
         scripted(
             1,
@@ -1583,6 +1658,71 @@ mod tests {
                 .unwrap(),
             ("t".to_string(), vec![0xbe, 0xef])
         );
+        lp::fake::clear();
+    }
+
+    #[test]
+    fn failure_json_preserves_all_four_certainty_x_retryability_combinations() {
+        let cases = [
+            (
+                Status::NotSubmitted,
+                Some(false),
+                Kind::NotSubmitted,
+                Certainty::DefinitelyNotSubmitted,
+                Some(false),
+            ),
+            (
+                Status::NotSubmitted,
+                Some(true),
+                Kind::NotSubmitted,
+                Certainty::DefinitelyNotSubmitted,
+                Some(true),
+            ),
+            (
+                Status::Unconfirmed,
+                Some(true),
+                Kind::Unconfirmed,
+                Certainty::OutcomeUnknown,
+                Some(true),
+            ),
+            (
+                Status::Unconfirmed,
+                Some(false),
+                Kind::Unconfirmed,
+                Certainty::OutcomeUnknown,
+                Some(false),
+            ),
+        ];
+        let route = Route {
+            discover: false,
+            configured: Some(("G", "/ip4/127.0.0.1/tcp/1")),
+            spread: 0,
+            bootstrap_peers: &[],
+            found: None,
+        };
+        for (status, wire_retryable, want_kind, want_certainty, want_retryable) in cases {
+            let frame = SponsorResponse {
+                request_id: "r".into(),
+                status,
+                message: Some("msg".into()),
+                result: None,
+                code: None,
+                retryable: wire_retryable,
+            }
+            .encode();
+            scripted(1, json!([]), Answer::Frame(frame));
+            let f = request(&Toy, &route, &req()).unwrap_err();
+            assert_eq!(f.kind, want_kind);
+            assert_eq!(f.certainty, want_certainty);
+            assert_eq!(f.retryable, want_retryable);
+            let j = f.json("allocator");
+            assert_eq!(j["certainty"], want_certainty.as_str());
+            assert_eq!(j["retryable"], json!(want_retryable.unwrap()));
+            assert_eq!(
+                j.get("unconfirmed").and_then(Value::as_bool),
+                (want_certainty == Certainty::OutcomeUnknown).then_some(true)
+            );
+        }
         lp::fake::clear();
     }
 }

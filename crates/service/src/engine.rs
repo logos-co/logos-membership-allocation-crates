@@ -21,8 +21,31 @@ pub const DEFAULT_MAX_EXEC_QUEUE: usize = 4;
 
 #[derive(Debug)]
 pub enum ExecError {
-    NotSubmitted(String),
-    Unconfirmed(String),
+    NotSubmitted { message: String, retryable: bool },
+    Unconfirmed { message: String, retryable: bool },
+}
+
+impl ExecError {
+    pub fn permanent_not_submitted(message: impl Into<String>) -> Self {
+        Self::NotSubmitted {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+
+    pub fn transient_not_submitted(message: impl Into<String>) -> Self {
+        Self::NotSubmitted {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+
+    pub fn unconfirmed(message: impl Into<String>) -> Self {
+        Self::Unconfirmed {
+            message: message.into(),
+            retryable: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,8 +229,8 @@ fn try_claim_slot(counter: &AtomicUsize, limit: usize) -> Option<InFlightGuard<'
 enum Outcome<G> {
     Granted(G),
     Refused(Refusal, String),
-    NotSubmitted(String),
-    Unconfirmed(String),
+    NotSubmitted { message: String, retryable: bool },
+    Unconfirmed { message: String, retryable: bool },
 }
 
 fn ask_verifier(module: &str, req: &VerifyRequestRef<'_>) -> Result<Verdict, String> {
@@ -407,18 +430,35 @@ impl<S: Service> Engine<S> {
                 Outcome::Refused(Refusal::Decode, format!("decode error: {e}")),
             ),
         };
-        let (status, message, result, code) = match outcome {
+        let (status, message, result, code, retryable) = match outcome {
             Outcome::Granted(grant) => (
                 Status::Granted,
                 None,
                 Some(self.service.encode_grant(&grant)),
                 None,
+                None,
             ),
-            Outcome::Refused(code, message) => {
-                (Status::Refused, Some(message), None, Some(code.code()))
-            }
-            Outcome::NotSubmitted(message) => (Status::NotSubmitted, Some(message), None, None),
-            Outcome::Unconfirmed(message) => (Status::Unconfirmed, Some(message), None, None),
+            Outcome::Refused(code, message) => (
+                Status::Refused,
+                Some(message),
+                None,
+                Some(code.code()),
+                Some(false),
+            ),
+            Outcome::NotSubmitted { message, retryable } => (
+                Status::NotSubmitted,
+                Some(message),
+                None,
+                None,
+                Some(retryable),
+            ),
+            Outcome::Unconfirmed { message, retryable } => (
+                Status::Unconfirmed,
+                Some(message),
+                None,
+                None,
+                Some(retryable),
+            ),
         };
         SponsorResponse {
             request_id,
@@ -426,6 +466,7 @@ impl<S: Service> Engine<S> {
             message,
             result,
             code: code.map(str::to_owned),
+            retryable,
         }
         .encode()
     }
@@ -549,10 +590,13 @@ impl<S: Service> Engine<S> {
                     );
                 }
                 let Some(slot) = try_claim_slot(&self.exec_queued, served.max_exec_queue) else {
-                    return Outcome::NotSubmitted(format!(
-                        "allocator busy: execution queue full ({} in flight); try again later",
-                        served.max_exec_queue
-                    ));
+                    return Outcome::NotSubmitted {
+                        message: format!(
+                            "allocator busy: execution queue full ({} in flight); try again later",
+                            served.max_exec_queue
+                        ),
+                        retryable: true,
+                    };
                 };
                 _queue_slot = Some(slot);
                 let reserve_outcome: Result<ReservedSpend, Outcome<S::Grant>> = {
@@ -631,10 +675,13 @@ impl<S: Service> Engine<S> {
 
         if _queue_slot.is_none() {
             let Some(slot) = try_claim_slot(&self.exec_queued, served.max_exec_queue) else {
-                return Outcome::NotSubmitted(format!(
-                    "allocator busy: execution queue full ({} in flight); try again later",
-                    served.max_exec_queue
-                ));
+                return Outcome::NotSubmitted {
+                    message: format!(
+                        "allocator busy: execution queue full ({} in flight); try again later",
+                        served.max_exec_queue
+                    ),
+                    retryable: true,
+                };
             };
             _queue_slot = Some(slot);
         }
@@ -646,11 +693,19 @@ impl<S: Service> Engine<S> {
         };
         match exec_result {
             Ok(grant) => Outcome::Granted(grant),
-            Err(ExecError::NotSubmitted(why)) => {
+            Err(ExecError::NotSubmitted {
+                message: why,
+                retryable,
+            }) => {
                 let store_note = self.release(reserved_spend.as_ref());
-                Outcome::NotSubmitted(format!("{why}{store_note}"))
+                Outcome::NotSubmitted {
+                    message: format!("{why}{store_note}"),
+                    retryable,
+                }
             }
-            Err(ExecError::Unconfirmed(why)) => Outcome::Unconfirmed(why),
+            Err(ExecError::Unconfirmed { message, retryable }) => {
+                Outcome::Unconfirmed { message, retryable }
+            }
         }
     }
 }
@@ -739,9 +794,9 @@ mod tests {
                 &json!([what, confirm_budget_s]),
                 1_000,
             )
-            .map_err(|e| ExecError::Unconfirmed(e.into_message()))?;
+            .map_err(|e| ExecError::unconfirmed(e.into_message()))?;
             match reply.get("error").and_then(Value::as_str) {
-                Some(why) => Err(ExecError::NotSubmitted(why.to_string())),
+                Some(why) => Err(ExecError::permanent_not_submitted(why)),
                 None => Ok(reply),
             }
         }
@@ -1540,7 +1595,7 @@ mod tests {
                 if let Some(rx) = lock(&self.exec_release).take() {
                     let _ = rx.recv_timeout(Duration::from_secs(5));
                 }
-                return Err(ExecError::NotSubmitted("aborted".into()));
+                return Err(ExecError::permanent_not_submitted("aborted"));
             }
             Ok(json!({ "landed": what }))
         }

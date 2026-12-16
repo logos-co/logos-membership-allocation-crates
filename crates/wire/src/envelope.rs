@@ -41,6 +41,62 @@ impl Status {
     }
 }
 
+/// Side-effect certainty of a failed allocation or submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Certainty {
+    /// Definitely not submitted / no on-chain side effect; safe to release credentials/nullifiers.
+    DefinitelyNotSubmitted,
+    /// Outcome is unknown (post-write read failure, ambiguous RPC timeout); hold credentials and poll.
+    OutcomeUnknown,
+}
+
+impl Certainty {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Certainty::DefinitelyNotSubmitted => "not_submitted",
+            Certainty::OutcomeUnknown => "unknown",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "not_submitted" => Some(Certainty::DefinitelyNotSubmitted),
+            "unknown" => Some(Certainty::OutcomeUnknown),
+            _ => None,
+        }
+    }
+}
+
+/// Retryability of a failed allocation or submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retryability {
+    /// Transient failure; caller may retry with backoff.
+    Transient,
+    /// Permanent / terminal refusal; caller should not retry with the same inputs.
+    Permanent,
+}
+
+impl Retryability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Retryability::Transient => "transient",
+            Retryability::Permanent => "permanent",
+        }
+    }
+
+    pub fn is_retryable(self) -> bool {
+        matches!(self, Retryability::Transient)
+    }
+
+    pub fn from_bool(retryable: bool) -> Self {
+        if retryable {
+            Retryability::Transient
+        } else {
+            Retryability::Permanent
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SponsorResponse {
     pub request_id: String,
@@ -48,6 +104,8 @@ pub struct SponsorResponse {
     pub message: Option<String>,
     pub result: Option<Vec<u8>>,
     pub code: Option<String>,
+    /// Optional explicit retryability (protobuf varint field 6). Absent when talking to older peers.
+    pub retryable: Option<bool>,
 }
 
 impl SponsorRequest {
@@ -112,6 +170,23 @@ impl SponsorRequest {
 }
 
 impl SponsorResponse {
+    pub fn certainty(&self) -> Option<Certainty> {
+        match self.status {
+            Status::Granted => None,
+            Status::Refused | Status::NotSubmitted => Some(Certainty::DefinitelyNotSubmitted),
+            Status::Unconfirmed => Some(Certainty::OutcomeUnknown),
+        }
+    }
+
+    pub fn retryability(&self) -> Option<Retryability> {
+        match self.status {
+            Status::Granted => None,
+            Status::Refused => Some(Retryability::from_bool(self.retryable.unwrap_or(false))),
+            Status::NotSubmitted => self.retryable.map(Retryability::from_bool),
+            Status::Unconfirmed => Some(Retryability::from_bool(self.retryable.unwrap_or(true))),
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         put_len_field(&mut out, 1, self.request_id.as_bytes());
@@ -125,19 +200,23 @@ impl SponsorResponse {
         if let Some(c) = &self.code {
             put_len_field(&mut out, 5, c.as_bytes());
         }
+        if let Some(retryable) = self.retryable {
+            put_varint_field(&mut out, 6, u64::from(retryable));
+        }
         out
     }
 
     pub fn decode(buf: &[u8]) -> Result<SponsorResponse, String> {
         let mut request_id = None;
         let mut status = None;
-        let (mut message, mut result, mut code) = (None, None, None);
+        let (mut message, mut result, mut code, mut retryable) = (None, None, None, None);
         walk_fields(buf, |field, v| match field {
             1 => request_id = Some(as_string(v)),
             2 => status = Some(as_u64(v)),
             3 => message = Some(as_string(v)),
             4 => result = Some(as_bytes(v)),
             5 => code = Some(as_string(v)),
+            6 => retryable = Some(as_u64(v) != 0),
             _ => {}
         })?;
         let status = status.ok_or("missing status")?;
@@ -147,6 +226,7 @@ impl SponsorResponse {
             message,
             result,
             code,
+            retryable,
         })
     }
 }
@@ -242,6 +322,7 @@ mod tests {
             message: None,
             result: Some(vec![1, 2]),
             code: None,
+            retryable: None,
         };
         let refused = SponsorResponse {
             request_id: "r".into(),
@@ -249,28 +330,95 @@ mod tests {
             message: Some("credential already used: n".into()),
             result: None,
             code: Some("credential_used".into()),
+            retryable: Some(false),
         };
-        let not_submitted = SponsorResponse {
+        let not_submitted_perm = SponsorResponse {
             request_id: "r".into(),
             status: Status::NotSubmitted,
             message: Some("the payer cannot pay".into()),
             result: None,
             code: None,
+            retryable: Some(false),
         };
-        let unconfirmed = SponsorResponse {
+        let not_submitted_trans = SponsorResponse {
+            request_id: "r".into(),
+            status: Status::NotSubmitted,
+            message: Some("allocator busy".into()),
+            result: None,
+            code: None,
+            retryable: Some(true),
+        };
+        let unconfirmed_trans = SponsorResponse {
             request_id: String::new(),
             status: Status::Unconfirmed,
             message: Some("not on chain".into()),
             result: None,
             code: None,
+            retryable: Some(true),
+        };
+        let unconfirmed_perm = SponsorResponse {
+            request_id: "r".into(),
+            status: Status::Unconfirmed,
+            message: Some("outcome unknown, do not retry".into()),
+            result: None,
+            code: None,
+            retryable: Some(false),
         };
         assert_eq!(
             granted.encode(),
             vec![0x0A, 0x01, b'r', 0x10, 0x01, 0x22, 0x02, 1, 2]
         );
-        for resp in [granted, refused, not_submitted, unconfirmed] {
+        assert_eq!(granted.certainty(), None);
+        assert_eq!(granted.retryability(), None);
+        assert_eq!(refused.certainty(), Some(Certainty::DefinitelyNotSubmitted));
+        assert_eq!(refused.retryability(), Some(Retryability::Permanent));
+        assert_eq!(
+            not_submitted_perm.certainty(),
+            Some(Certainty::DefinitelyNotSubmitted)
+        );
+        assert_eq!(
+            not_submitted_perm.retryability(),
+            Some(Retryability::Permanent)
+        );
+        assert_eq!(
+            not_submitted_trans.certainty(),
+            Some(Certainty::DefinitelyNotSubmitted)
+        );
+        assert_eq!(
+            not_submitted_trans.retryability(),
+            Some(Retryability::Transient)
+        );
+        assert_eq!(
+            unconfirmed_trans.certainty(),
+            Some(Certainty::OutcomeUnknown)
+        );
+        assert_eq!(
+            unconfirmed_trans.retryability(),
+            Some(Retryability::Transient)
+        );
+        assert_eq!(
+            unconfirmed_perm.certainty(),
+            Some(Certainty::OutcomeUnknown)
+        );
+        assert_eq!(
+            unconfirmed_perm.retryability(),
+            Some(Retryability::Permanent)
+        );
+        for resp in [
+            granted,
+            refused,
+            not_submitted_perm,
+            not_submitted_trans,
+            unconfirmed_trans,
+            unconfirmed_perm,
+        ] {
             assert_eq!(SponsorResponse::decode(&resp.encode()).unwrap(), resp);
         }
+        // Legacy frame without field 6 decodes with retryable: None.
+        let legacy = SponsorResponse::decode(&[0x0A, 0x01, b'r', 0x10, 0x03]).unwrap();
+        assert_eq!(legacy.status, Status::NotSubmitted);
+        assert_eq!(legacy.retryable, None);
+        assert_eq!(legacy.retryability(), None);
         assert_eq!(
             SponsorResponse::decode(&[0x0A, 0x01, b'r']).unwrap_err(),
             "missing status"

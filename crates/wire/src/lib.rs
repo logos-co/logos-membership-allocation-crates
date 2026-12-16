@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 pub mod envelope;
 pub mod proto;
 
+pub use envelope::{Certainty, Retryability};
+
 pub const MAX_ADVERTISED_PAIRS: usize = 8;
 const PAIR_DIGEST_LEN: usize = 3;
 

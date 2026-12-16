@@ -67,6 +67,33 @@ impl Spend {
 const USE_MARK: char = '#';
 const TIE_MARK: char = '@';
 
+struct ReservedSpend {
+    use_key: String,
+    base: String,
+    uses: u32,
+    tie_key: Option<String>,
+}
+
+fn inspect_spend(
+    store: &NullifierStore,
+    base: &str,
+    uses: u32,
+    tie_prefix: &str,
+) -> (u32, Option<String>, Option<String>) {
+    let mut used = 0u32;
+    let mut free = None;
+    for k in 0..uses {
+        let key = use_key(base, k);
+        if store.is_spent(&key) {
+            used += 1;
+        } else if free.is_none() {
+            free = Some(key.into_owned());
+        }
+    }
+    let tied = store.suffix_of(tie_prefix).map(str::to_owned);
+    (used, free, tied)
+}
+
 fn use_key(base: &str, k: u32) -> Cow<'_, str> {
     if k == 0 {
         Cow::Borrowed(base)
@@ -241,7 +268,9 @@ impl<S: Service> Engine<S> {
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| *n >= 1 && *n <= MAX_IN_FLIGHT_STREAMS)
                 .ok_or_else(|| {
-                    format!("maxQueueDepth must be an integer between 1 and {MAX_IN_FLIGHT_STREAMS}")
+                    format!(
+                        "maxQueueDepth must be an integer between 1 and {MAX_IN_FLIGHT_STREAMS}"
+                    )
                 })?,
         };
         let (advertise_wanted, advertise_addrs) = advertise_args(&a)?;
@@ -346,12 +375,22 @@ impl<S: Service> Engine<S> {
         );
     }
 
-    fn release(&self, keys: &[String]) -> String {
+    fn release(&self, reserved: Option<&ReservedSpend>) -> String {
+        let Some(reserved) = reserved else {
+            return String::new();
+        };
         let mut store = lock(&self.nullifiers);
         let mut note = String::new();
-        for key in keys {
-            if let Err(e) = store.release(key) {
-                note = format!("; nullifier store: {e}");
+        if let Err(e) = store.release(&reserved.use_key) {
+            note = format!("; nullifier store: {e}");
+        }
+        if let Some(tie_key) = &reserved.tie_key {
+            let any_use_spent =
+                (0..reserved.uses).any(|k| store.is_spent(&use_key(&reserved.base, k)));
+            if !any_use_spent && store.is_spent(tie_key) {
+                if let Err(e) = store.release(tie_key) {
+                    note = format!("; nullifier store: {e}");
+                }
             }
         }
         note
@@ -418,7 +457,7 @@ impl<S: Service> Engine<S> {
         };
 
         let auth_type = String::from_utf8_lossy(&req.authentication_type);
-        let mut reserved: Vec<String> = Vec::new();
+        let mut reserved_spend: Option<ReservedSpend> = None;
         let mut _queue_slot: Option<InFlightGuard<'_>> = None;
 
         if !served.auth_verifiers.is_empty() {
@@ -484,20 +523,11 @@ impl<S: Service> Engine<S> {
                 let base =
                     auth_vector::namespaced_nullifier(self.service.scope(&job), &auth_type, &nul);
                 let spend = self.service.spend(cfg, &body, &job);
+                let uses = spend.uses.max(1);
                 let tie_prefix = format!("{base}{TIE_MARK}");
                 let (used, free, tied) = {
                     let store = lock(&self.nullifiers);
-                    let mut used = 0u32;
-                    let mut free = None;
-                    for k in 0..spend.uses.max(1) {
-                        let key = use_key(&base, k);
-                        if store.is_spent(&key) {
-                            used += 1;
-                        } else if free.is_none() {
-                            free = Some(key.into_owned());
-                        }
-                    }
-                    (used, free, store.suffix_of(&tie_prefix).map(str::to_owned))
+                    inspect_spend(&store, &base, uses, &tie_prefix)
                 };
                 if let (Some(want), Some(tied)) = (&spend.tie, &tied) {
                     if tied != want {
@@ -512,12 +542,12 @@ impl<S: Service> Engine<S> {
                         return Outcome::Granted(grant);
                     }
                 }
-                let Some(key) = free else {
+                if free.is_none() {
                     return Refused(
                         Refusal::CredentialUsed,
                         format!("credential already used: {base}"),
                     );
-                };
+                }
                 let Some(slot) = try_claim_slot(&self.exec_queued, served.max_exec_queue) else {
                     return Outcome::NotSubmitted(format!(
                         "allocator busy: execution queue full ({} in flight); try again later",
@@ -525,39 +555,76 @@ impl<S: Service> Engine<S> {
                     ));
                 };
                 _queue_slot = Some(slot);
-                let tie_key = match (spend.tie, tied) {
-                    (Some(want), None) => Some(format!("{tie_prefix}{want}")),
-                    _ => None,
-                };
-                let reserve_err = {
+                let reserve_outcome: Result<ReservedSpend, Outcome<S::Grant>> = {
                     let mut store = lock(&self.nullifiers);
-                    let mut failure = None;
-                    for key in std::iter::once(key).chain(tie_key) {
+                    let (_used, current_free, current_tied) =
+                        inspect_spend(&store, &base, uses, &tie_prefix);
+                    if let (Some(want), Some(tied)) = (&spend.tie, &current_tied) {
+                        if tied != want {
+                            Err(Refused(
+                                Refusal::CredentialUsed,
+                                format!("credential already used for {tied}: {base}"),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    } else {
+                        Ok(())
+                    }
+                    .and_then(|()| {
+                        let key = current_free.ok_or_else(|| {
+                            Refused(
+                                Refusal::CredentialUsed,
+                                format!("credential already used: {base}"),
+                            )
+                        })?;
+                        let full_tie_key = spend.tie.map(|want| format!("{tie_prefix}{want}"));
+                        let need_tie_write = full_tie_key.is_some() && current_tied.is_none();
                         match store.reserve(&key) {
-                            Ok(true) => reserved.push(key),
+                            Ok(true) => {}
                             Ok(false) => {
-                                failure = Some(Refused(
+                                return Err(Refused(
                                     Refusal::CredentialUsed,
                                     format!("credential already used: {base}"),
                                 ));
-                                break;
                             }
                             Err(e) => {
-                                failure =
-                                    Some(Refused(Refusal::Store, format!("nullifier store: {e}")));
-                                break;
+                                return Err(Refused(
+                                    Refusal::Store,
+                                    format!("nullifier store: {e}"),
+                                ));
                             }
                         }
-                    }
-                    if failure.is_some() {
-                        for key in &reserved {
-                            let _ = store.release(key);
+                        if need_tie_write {
+                            if let Some(tie_key) = &full_tie_key {
+                                let tie_err = match store.reserve(tie_key) {
+                                    Ok(true) => None,
+                                    Ok(false) => Some(Refused(
+                                        Refusal::CredentialUsed,
+                                        format!("credential already used: {base}"),
+                                    )),
+                                    Err(e) => Some(Refused(
+                                        Refusal::Store,
+                                        format!("nullifier store: {e}"),
+                                    )),
+                                };
+                                if let Some(refusal) = tie_err {
+                                    let _ = store.release(&key);
+                                    return Err(refusal);
+                                }
+                            }
                         }
-                    }
-                    failure
+                        Ok(ReservedSpend {
+                            use_key: key,
+                            base,
+                            uses,
+                            tie_key: full_tie_key,
+                        })
+                    })
                 };
-                if let Some(refusal) = reserve_err {
-                    return refusal;
+                match reserve_outcome {
+                    Ok(r) => reserved_spend = Some(r),
+                    Err(refusal) => return refusal,
                 }
             }
         }
@@ -580,7 +647,7 @@ impl<S: Service> Engine<S> {
         match exec_result {
             Ok(grant) => Outcome::Granted(grant),
             Err(ExecError::NotSubmitted(why)) => {
-                let store_note = self.release(&reserved);
+                let store_note = self.release(reserved_spend.as_ref());
                 Outcome::NotSubmitted(format!("{why}{store_note}"))
             }
             Err(ExecError::Unconfirmed(why)) => Outcome::Unconfirmed(why),
@@ -1243,7 +1310,10 @@ mod tests {
         let e = vector_engine(&store);
 
         // First spend "aa" so "done-before" can hit settled() while another execute() is blocked.
-        assert_eq!(grant(&ask(&e, "r0", "t", "first")), json!({ "landed": true }));
+        assert_eq!(
+            grant(&ask(&e, "r0", "t", "first")),
+            json!({ "landed": true })
+        );
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -1346,7 +1416,10 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(1));
 
         let _ = release_tx.send(());
-        assert_eq!(grant(&blocker.join().unwrap()), json!({ "landed": "first" }));
+        assert_eq!(
+            grant(&blocker.join().unwrap()),
+            json!({ "landed": "first" })
+        );
 
         // Once the queue drains, "n2" succeeds cleanly because its nullifier was never spent.
         assert_eq!(
@@ -1355,5 +1428,414 @@ mod tests {
         );
         lp::fake::clear();
         let _ = std::fs::remove_file(&store);
+    }
+
+    struct InterleavedService {
+        settled_entered: Mutex<Option<mpsc::Sender<()>>>,
+        settled_release: Mutex<Option<mpsc::Receiver<()>>>,
+        exec_entered: Mutex<Option<mpsc::Sender<()>>>,
+        exec_release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl InterleavedService {
+        fn new(
+            settled_entered: mpsc::Sender<()>,
+            settled_release: mpsc::Receiver<()>,
+            exec_entered: Option<mpsc::Sender<()>>,
+            exec_release: Option<mpsc::Receiver<()>>,
+        ) -> Self {
+            Self {
+                settled_entered: Mutex::new(Some(settled_entered)),
+                settled_release: Mutex::new(Some(settled_release)),
+                exec_entered: Mutex::new(exec_entered),
+                exec_release: Mutex::new(exec_release),
+            }
+        }
+    }
+
+    impl Service for InterleavedService {
+        type Cfg = String;
+        type Body = String;
+        type Job = String;
+        type Grant = Value;
+
+        const NAME: &'static str = "interleaved";
+        const CODEC: &'static str = "/test/interleaved/1.0.0";
+        const DOMAIN: &'static str = "interleaved";
+        const ACTION_KIND: &'static str = "interleaved/do";
+
+        fn configure(&self, args: &Value) -> Result<Configured<String>, String> {
+            let scope = args
+                .get("scope")
+                .and_then(Value::as_str)
+                .ok_or("missing scope")?;
+            Ok(Configured {
+                cfg: scope.to_string(),
+                scopes: vec![scope.to_string()],
+                reply: json!({ "scopes": [scope] }),
+            })
+        }
+
+        fn parse(&self, action: &[u8]) -> Result<String, String> {
+            String::from_utf8(action.to_vec()).map_err(|e| format!("action: {e}"))
+        }
+
+        fn precheck(&self, what: &String) -> Result<(), String> {
+            if what.is_empty() {
+                return Err("nothing asked".into());
+            }
+            Ok(())
+        }
+
+        fn admit(&self, cfg: &String, scope: Option<&str>, _: &String) -> Result<String, Denial> {
+            if scope.is_some_and(|s| s != cfg) {
+                return Err(Denial::scope("scope not served".into()));
+            }
+            Ok(cfg.to_owned())
+        }
+
+        fn scope<'a>(&self, job: &'a String) -> &'a str {
+            job
+        }
+
+        fn spend(&self, _: &String, what: &String, _: &String) -> Spend {
+            if let Some(rest) = what.strip_prefix("acct:") {
+                Spend {
+                    uses: 3,
+                    tie: Some(rest.split('/').next().unwrap_or("").to_string()),
+                }
+            } else if let Some(rest) = what.strip_prefix("exhaust:") {
+                Spend {
+                    uses: 2,
+                    tie: Some(rest.split('/').next().unwrap_or("").to_string()),
+                }
+            } else {
+                Spend { uses: 3, tie: None }
+            }
+        }
+
+        fn settled(&self, _: &String, what: &String, _: &String) -> Option<Value> {
+            if what.ends_with("/pause") {
+                if let Some(tx) = lock(&self.settled_entered).take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = lock(&self.settled_release).take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            None
+        }
+
+        fn execute(
+            &self,
+            _: &String,
+            what: &String,
+            _: &String,
+            _: u64,
+        ) -> Result<Value, ExecError> {
+            if what.ends_with("/block-fail") {
+                if let Some(tx) = lock(&self.exec_entered).take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = lock(&self.exec_release).take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                return Err(ExecError::NotSubmitted("aborted".into()));
+            }
+            Ok(json!({ "landed": what }))
+        }
+
+        fn encode_grant(&self, grant: &Value) -> Vec<u8> {
+            grant.to_string().into_bytes()
+        }
+    }
+
+    fn interleaved_req(id: &str, what: &str) -> Vec<u8> {
+        SponsorRequest {
+            request_id: id.into(),
+            authentication_type: b"t".to_vec(),
+            authentication_payload: Vec::new(),
+            action_kind: InterleavedService::ACTION_KIND.into(),
+            action: what.as_bytes().to_vec(),
+            scope: None,
+        }
+        .encode()
+    }
+
+    #[test]
+    fn interleaved_tie_conflict_across_settled_lock_drop_is_rejected_safely() {
+        let store = tmp("tie-toctou");
+        let (settled_entered_tx, settled_entered_rx) = mpsc::channel();
+        let (settled_release_tx, settled_release_rx) = mpsc::channel();
+        let (exec_entered_tx, exec_entered_rx) = mpsc::channel();
+        let (exec_release_tx, exec_release_rx) = mpsc::channel();
+
+        let e = Arc::new(Engine::new(InterleavedService::new(
+            settled_entered_tx,
+            settled_release_rx,
+            Some(exec_entered_tx),
+            Some(exec_release_rx),
+        )));
+        lp::fake::install(Box::new(|_, m, _| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "dd" })),
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let args = json!({
+            "scope": SCOPE,
+            "advertise": false,
+            "consumedNullifiersPath": store,
+            "authVerifiers": { "t": { "module": "ver" } },
+        });
+        assert_eq!(
+            e.serve(&mut ServeState::default(), &args.to_string())
+                .unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let nul = auth_vector::namespaced_nullifier(SCOPE, "t", "dd");
+        let lines = || {
+            let mut l: Vec<String> = crate::nullifiers::load_nullifiers(&store)
+                .unwrap()
+                .into_iter()
+                .collect();
+            l.sort();
+            l
+        };
+
+        // Spend slot 0 untied so subsequent calls enter settled() after dropping the first lock.
+        let r0 = SponsorResponse::decode(&e.handle_request(&interleaved_req("r0", "untied"), None))
+            .unwrap();
+        assert_eq!(grant(&r0), json!({ "landed": "untied" }));
+
+        // Bob reads stale (free = nul#1, tied = None) under lock 1 and pauses in settled().
+        let bob_engine = Arc::clone(&e);
+        let bob = std::thread::spawn(move || {
+            lp::fake::install(Box::new(|_, m, _| match m {
+                auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "dd" })),
+                m => Err(format!("unscripted {m}")),
+            }));
+            let resp = SponsorResponse::decode(
+                &bob_engine.handle_request(&interleaved_req("bob", "acct:bob/pause"), None),
+            )
+            .unwrap();
+            lp::fake::clear();
+            resp
+        });
+        settled_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("bob entered settled()");
+
+        // While Bob holds no lock: Alice #1 reserves nul#1 + nul@alice and blocks in execute(),
+        // Alice #2 reserves nul#2 and queues on executing, then Alice #1 returns NotSubmitted
+        // (releasing nul#1 while keeping nul@alice because nul#2 is still spent) and Alice #2
+        // succeeds. That leaves nul#1 FREE again while nul@alice IS TIED — the exact stale state
+        // where only re-checking tie under the second lock catches Bob's conflict.
+        let a1_engine = Arc::clone(&e);
+        let alice1 = std::thread::spawn(move || {
+            lp::fake::install(Box::new(|_, m, _| match m {
+                auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "dd" })),
+                m => Err(format!("unscripted {m}")),
+            }));
+            let resp = SponsorResponse::decode(
+                &a1_engine.handle_request(&interleaved_req("a1", "acct:alice/block-fail"), None),
+            )
+            .unwrap();
+            lp::fake::clear();
+            resp
+        });
+        exec_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("alice1 entered execute()");
+
+        let a2_engine = Arc::clone(&e);
+        let alice2 = std::thread::spawn(move || {
+            lp::fake::install(Box::new(|_, m, _| match m {
+                auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "dd" })),
+                m => Err(format!("unscripted {m}")),
+            }));
+            let resp = SponsorResponse::decode(
+                &a2_engine.handle_request(&interleaved_req("a2", "acct:alice/ok"), None),
+            )
+            .unwrap();
+            lp::fake::clear();
+            resp
+        });
+
+        let slot2 = format!("{nul}#2");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::nullifiers::load_nullifiers(&store)
+            .unwrap()
+            .contains(&slot2)
+        {
+            assert!(Instant::now() < deadline, "alice2 did not reserve {slot2}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let _ = exec_release_tx.send(());
+        assert_eq!(alice1.join().unwrap().status, Status::NotSubmitted);
+        assert_eq!(
+            grant(&alice2.join().unwrap()),
+            json!({ "landed": "acct:alice/ok" })
+        );
+        assert_eq!(
+            lines(),
+            [nul.clone(), format!("{nul}#2"), format!("{nul}@alice")]
+        );
+
+        // Resume Bob: lock 2 must re-check tie_prefix, reject cleanly, and write nothing.
+        let _ = settled_release_tx.send(());
+        let bob_resp = bob.join().unwrap();
+        assert_eq!(
+            refusal(&bob_resp),
+            (
+                "credential_used",
+                format!("credential already used for alice: {nul}").as_str()
+            )
+        );
+        assert_eq!(
+            lines(),
+            [nul.clone(), format!("{nul}#2"), format!("{nul}@alice")]
+        );
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn interleaved_same_tie_repicks_free_slot_and_exhaustion_is_rejected() {
+        // Part 1: same-tie concurrent caller re-picks the remaining free slot under lock 2.
+        let store1 = tmp("tie-repick");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let e1 = Arc::new(Engine::new(InterleavedService::new(
+            entered_tx, release_rx, None, None,
+        )));
+        lp::fake::install(Box::new(|_, m, _| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "ee" })),
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let _ = e1.serve(
+            &mut ServeState::default(),
+            &json!({
+                "scope": SCOPE,
+                "advertise": false,
+                "consumedNullifiersPath": store1,
+                "authVerifiers": { "t": { "module": "ver" } },
+            })
+            .to_string(),
+        );
+        let nul1 = auth_vector::namespaced_nullifier(SCOPE, "t", "ee");
+        let r0 = SponsorResponse::decode(
+            &e1.handle_request(&interleaved_req("r0", "acct:alice/1"), None),
+        )
+        .unwrap();
+        assert_eq!(grant(&r0), json!({ "landed": "acct:alice/1" }));
+
+        let e1_bg = Arc::clone(&e1);
+        let slow = std::thread::spawn(move || {
+            lp::fake::install(Box::new(|_, m, _| match m {
+                auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "ee" })),
+                m => Err(format!("unscripted {m}")),
+            }));
+            let resp = SponsorResponse::decode(
+                &e1_bg.handle_request(&interleaved_req("r1", "acct:alice/pause"), None),
+            )
+            .unwrap();
+            lp::fake::clear();
+            resp
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("slow alice entered settled()");
+
+        // Concurrent Alice takes nul1#1 while slow Alice is in settled().
+        let fast = SponsorResponse::decode(
+            &e1.handle_request(&interleaved_req("r2", "acct:alice/2"), None),
+        )
+        .unwrap();
+        assert_eq!(grant(&fast), json!({ "landed": "acct:alice/2" }));
+
+        // Slow Alice resumes and re-picks nul1#2 cleanly.
+        let _ = release_tx.send(());
+        assert_eq!(
+            grant(&slow.join().unwrap()),
+            json!({ "landed": "acct:alice/pause" })
+        );
+        let mut stored: Vec<String> = crate::nullifiers::load_nullifiers(&store1)
+            .unwrap()
+            .into_iter()
+            .collect();
+        stored.sort();
+        assert_eq!(
+            stored,
+            [
+                nul1.clone(),
+                format!("{nul1}#1"),
+                format!("{nul1}#2"),
+                format!("{nul1}@alice"),
+            ]
+        );
+        let _ = std::fs::remove_file(&store1);
+
+        // Part 2: concurrent caller exhausts uses while another is paused in settled().
+        let store2 = tmp("uses-exhaust-toctou");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let e2 = Arc::new(Engine::new(InterleavedService::new(
+            entered_tx, release_rx, None, None,
+        )));
+        let _ = e2.serve(
+            &mut ServeState::default(),
+            &json!({
+                "scope": SCOPE,
+                "advertise": false,
+                "consumedNullifiersPath": store2,
+                "authVerifiers": { "t": { "module": "ver" } },
+            })
+            .to_string(),
+        );
+        let nul2 = auth_vector::namespaced_nullifier(SCOPE, "t", "ee");
+        let r0 = SponsorResponse::decode(
+            &e2.handle_request(&interleaved_req("r0", "exhaust:alice/1"), None),
+        )
+        .unwrap();
+        assert_eq!(grant(&r0), json!({ "landed": "exhaust:alice/1" }));
+
+        let e2_bg = Arc::clone(&e2);
+        let late = std::thread::spawn(move || {
+            lp::fake::install(Box::new(|_, m, _| match m {
+                auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "ee" })),
+                m => Err(format!("unscripted {m}")),
+            }));
+            let resp = SponsorResponse::decode(
+                &e2_bg.handle_request(&interleaved_req("r1", "exhaust:alice/pause"), None),
+            )
+            .unwrap();
+            lp::fake::clear();
+            resp
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("late alice entered settled()");
+
+        // Winner consumes the 2nd (and final) use while late is in settled().
+        let winner = SponsorResponse::decode(
+            &e2.handle_request(&interleaved_req("r2", "exhaust:alice/2"), None),
+        )
+        .unwrap();
+        assert_eq!(grant(&winner), json!({ "landed": "exhaust:alice/2" }));
+
+        let _ = release_tx.send(());
+        assert_eq!(
+            refusal(&late.join().unwrap()),
+            (
+                "credential_used",
+                format!("credential already used: {nul2}").as_str()
+            )
+        );
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store2);
     }
 }

@@ -23,7 +23,7 @@ jobs:
         run: python3 tools/check-workflows.py
 
   cargo:
-    name: cargo (clippy, test)
+    name: cargo (fmt, clippy, test)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -38,6 +38,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-on-failure: true
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
 
       - name: cargo clippy
         run: cargo clippy --locked --all-targets -- -D warnings

@@ -152,7 +152,12 @@ fn create_client(target: &str) -> bool {
 /// For a module whose calls run on the Qt main thread (`concurrency` single, the default).
 /// Clients are opened only on the thread that calls this: a worker opening one would wait
 /// for the main thread, which may be waiting for that worker.
+#[deprecated(note = "use init_as / init_concurrent_as with explicit module name")]
 pub fn init(targets: &[&str]) {
+    init_inner(targets);
+}
+
+fn init_inner(targets: &[&str]) {
     let _ = OWNER.set(std::thread::current().id());
     for t in targets {
         create_client(t);
@@ -164,16 +169,17 @@ pub fn init_as(origin_name: &str, targets: &[&str]) {
     if !trimmed.is_empty() {
         let _ = ORIGIN.set(trimmed.to_owned());
     }
-    init(targets);
+    init_inner(targets);
 }
 
 /// `init` for a module whose metadata declares `"concurrency": "multi"`: its calls run on
 /// worker threads, never on the Qt main thread, so a client may be opened from any thread.
 /// `lp_client_create` (logos-protocol 0.9.0) builds a Qt-affine client on the main thread
 /// and returns once it has.
+#[deprecated(note = "use init_as / init_concurrent_as with explicit module name")]
 pub fn init_concurrent(targets: &[&str]) {
     ANY_THREAD.store(true, Ordering::SeqCst);
-    init(targets);
+    init_inner(targets);
 }
 
 /// Combined `init_concurrent` + `init_as` for `"concurrency": "multi"` modules that identify
@@ -665,7 +671,9 @@ mod tests {
         let before = from_worker();
         assert!(before.contains("off the owner thread"), "{before}");
 
-        init_concurrent(&[]);
+        // Use the same module name as `init_as_records_module_origin` so parallel test
+        // execution never races on the process-wide `ORIGIN` OnceLock.
+        init_concurrent_as("membership_allocation_module", &[]);
         let after = from_worker();
         assert!(
             after.starts_with("lp_client_create failed for auth_module"),

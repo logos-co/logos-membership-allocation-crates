@@ -22,6 +22,7 @@ ureq = { version = "2", default-features = false, features = ["tls"], optional =
 
 [dev-dependencies]
 paymaster_lp = { path = "../lp", features = ["test-fake"] }
+proptest = "1"
 
 [lints]
 workspace = true

@@ -19,7 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
 blake2 = "0.10"
-ureq = { version = "2", default-features = false }
+ureq = { version = "2", default-features = false, features = ["tls"] }
 auth_vector = { path = "../auth-vector" }
 zksign_light = { path = "../zksign-light", default-features = false, features = ["client"] }
 logos-blockchain-groth16 = { git = "https://github.com/logos-blockchain/logos-blockchain", rev = "f6d4267fe7d1ff8ab4cb30e9a18154bc66e10c30", optional = true }

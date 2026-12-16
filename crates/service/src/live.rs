@@ -152,9 +152,12 @@ pub(crate) fn worker_loop(
             .name(format!("{name}-stream-{stream_id}"))
             .spawn(move || {
                 let _guard = InFlightGuard(counter);
-                if let Err(e) =
-                    handle_stream(stream_id, peer_owned.as_deref(), max_request_bytes, &*handle_fn)
-                {
+                if let Err(e) = handle_stream(
+                    stream_id,
+                    peer_owned.as_deref(),
+                    max_request_bytes,
+                    &*handle_fn,
+                ) {
                     eprintln!("{name} serve: stream {stream_id}: {e}");
                 }
             })

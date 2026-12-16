@@ -1530,7 +1530,11 @@ mod tests {
             Answer::Error("protocolRequest: dial failed: Failed to dial: timeout"),
         );
         let f = request(&Toy, &route, &req()).unwrap_err();
-        assert_eq!(f.kind, Kind::NoProvider, "dial timeout never sent the request");
+        assert_eq!(
+            f.kind,
+            Kind::NoProvider,
+            "dial timeout never sent the request"
+        );
         assert_eq!(asked(), 3, "tried A, B, and configured G");
         lp::fake::clear();
     }

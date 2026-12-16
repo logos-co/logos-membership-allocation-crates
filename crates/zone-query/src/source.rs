@@ -67,14 +67,16 @@ pub trait ZoneSource: Send + Sync {
 }
 
 /// The valid-root window: the newest roots of batches that are adopted or finalized and not
-/// superseded, at most `window`, ending at the newest one whose batch removes a leaf.
+/// superseded, at most `window.min(MAX_WINDOW_SIZE)`, ending at the newest one whose batch
+/// removes a leaf.
 pub fn valid_window(roots: &[ZoneRoot], window: u32) -> Vec<Root> {
+    let limit = window.min(MAX_WINDOW_SIZE) as usize;
     let mut out = Vec::new();
     for r in roots
         .iter()
         .filter(|r| r.settlement != Settlement::Pending && !r.superseded)
     {
-        if out.len() >= window as usize {
+        if out.len() >= limit {
             break;
         }
         out.push(Root {
@@ -628,5 +630,141 @@ pub(crate) mod tests {
         ))
         .unwrap();
         assert_eq!(none.status, Status::BadRequest);
+    }
+
+    #[test]
+    fn valid_window_invariants_hold_across_generated_root_sequences() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+        let settlement_strat = prop_oneof![
+            Just(Settlement::Pending),
+            Just(Settlement::Adopted),
+            Just(Settlement::Finalized),
+        ];
+        let entry_strat = (settlement_strat, any::<bool>(), any::<bool>());
+        let case_strat = (prop::collection::vec(entry_strat, 0..=96), 0u32..=128);
+
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases: 600,
+                failure_persistence: None,
+                ..Config::default()
+            },
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+
+        runner
+            .run(&case_strat, |(specs, window)| {
+                let total = specs.len();
+                let roots: Vec<ZoneRoot> = specs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (settlement, superseded, has_removal))| {
+                        let mut root = [0u8; 32];
+                        root[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+                        ZoneRoot {
+                            root,
+                            to_lez_block_id: (total - idx) as u64,
+                            has_removal,
+                            settlement,
+                            superseded,
+                        }
+                    })
+                    .collect();
+
+                let got = valid_window(&roots, window);
+                let expected_cap = window.min(MAX_WINDOW_SIZE) as usize;
+                prop_assert!(
+                    got.len() <= expected_cap,
+                    "len {} exceeded cap {} (window={})",
+                    got.len(),
+                    expected_cap,
+                    window
+                );
+
+                let first_eligible_removal = roots.iter().position(|r| {
+                    r.settlement != Settlement::Pending && !r.superseded && r.has_removal
+                });
+
+                let mut prev_idx: Option<usize> = None;
+                for (pos, out_root) in got.iter().enumerate() {
+                    let idx = u64::from_le_bytes(out_root.root[..8].try_into().unwrap()) as usize;
+                    prop_assert!(idx < roots.len());
+                    if let Some(prev) = prev_idx {
+                        prop_assert!(idx > prev, "order broke: {} after {}", idx, prev);
+                    }
+                    prev_idx = Some(idx);
+
+                    let src = &roots[idx];
+                    prop_assert_ne!(
+                        src.settlement,
+                        Settlement::Pending,
+                        "pending root entered window at {}",
+                        idx
+                    );
+                    prop_assert!(!src.superseded, "superseded root entered window at {}", idx);
+                    prop_assert_eq!(out_root.root, src.root);
+                    prop_assert_eq!(out_root.to_lez_block_id, src.to_lez_block_id);
+                    prop_assert_eq!(out_root.has_removal, src.has_removal);
+
+                    if let Some(cut) = first_eligible_removal {
+                        prop_assert!(
+                            idx <= cut,
+                            "root at {} older than newest eligible removal {} survived",
+                            idx,
+                            cut
+                        );
+                    }
+                    if out_root.has_removal {
+                        prop_assert_eq!(
+                            pos + 1,
+                            got.len(),
+                            "removal root at pos {} must terminate the window",
+                            pos
+                        );
+                        prop_assert_eq!(Some(idx), first_eligible_removal);
+                    }
+                }
+
+                // Completeness check against the exact specification model.
+                let mut expected_indices = Vec::new();
+                for (idx, r) in roots.iter().enumerate() {
+                    if r.settlement == Settlement::Pending || r.superseded {
+                        continue;
+                    }
+                    if expected_indices.len() >= expected_cap {
+                        break;
+                    }
+                    expected_indices.push(idx);
+                    if r.has_removal {
+                        break;
+                    }
+                }
+                let got_indices: Vec<usize> = got
+                    .iter()
+                    .map(|r| u64::from_le_bytes(r.root[..8].try_into().unwrap()) as usize)
+                    .collect();
+                prop_assert_eq!(got_indices, expected_indices);
+
+                if window >= 1 {
+                    let resp = ask_with(
+                        &Fake::new(roots),
+                        "prop",
+                        Query::Roots {
+                            window_size: window,
+                        },
+                    );
+                    if got.is_empty() {
+                        prop_assert_eq!(resp.status, Status::NotReady);
+                        prop_assert!(resp.roots.is_empty());
+                    } else {
+                        prop_assert_eq!(resp.status, Status::Ok);
+                        prop_assert_eq!(resp.roots, got);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 }

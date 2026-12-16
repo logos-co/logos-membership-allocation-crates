@@ -14,7 +14,7 @@ client = ["dep:ureq", "dep:serde_json"]
 hex = "0.4"
 auth_vector = { path = "../auth-vector" }
 serde_json = { version = "1", optional = true }
-ureq = { version = "2", default-features = false, optional = true }
+ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 logos-blockchain-groth16 = { git = "https://github.com/logos-blockchain/logos-blockchain", rev = "f6d4267fe7d1ff8ab4cb30e9a18154bc66e10c30", optional = true }
 logos-blockchain-poseidon2 = { git = "https://github.com/logos-blockchain/logos-blockchain", rev = "f6d4267fe7d1ff8ab4cb30e9a18154bc66e10c30", optional = true }
 ark-ff = { version = "0.5", default-features = false, optional = true }

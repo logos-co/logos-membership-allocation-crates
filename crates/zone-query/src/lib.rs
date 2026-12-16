@@ -11,6 +11,7 @@ pub mod client;
 #[cfg(feature = "server")]
 pub mod server;
 
+pub use http::HTTP_REQUEST_TIMEOUT;
 pub use source::{
     handle_request, handle_request_among, valid_window, Settlement, SourceError, ZoneProof,
     ZoneRoot, ZoneRoots, ZoneSource,

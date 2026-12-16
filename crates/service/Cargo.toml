@@ -16,6 +16,7 @@ hex = "0.4"
 paymaster_lp = { path = "../lp", features = ["test-fake"] }
 auth_vectors = { path = "../auth-vectors", default-features = false, features = ["verify"] }
 base64 = "0.22"
+proptest = "1"
 
 [lints]
 workspace = true

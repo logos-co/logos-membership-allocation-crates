@@ -81,11 +81,58 @@ fn append_missing(path: &str, nullifiers: &HashSet<String>) -> Result<(), String
     Ok(())
 }
 
+fn finish_atomic_write(
+    mut f: std::fs::File,
+    data: &[u8],
+    tmp: &std::path::Path,
+    target: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, target)
+}
+
+fn write_atomic(path: &str, data: &[u8]) -> Result<(), String> {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let target = Path::new(path);
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("nullifiers");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("write {path}: {e}"))?;
+    if let Err(e) = finish_atomic_write(f, data, &tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write {path}: {e}"));
+    }
+    Ok(())
+}
+
 fn remove_nullifier(path: &str, nullifier_hex: &str) -> Result<(), String> {
     if path.is_empty() {
         return Ok(());
     }
-    let contents = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    let contents = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("read {path}: {e}")),
+    };
     let kept: Vec<&str> = contents
         .lines()
         .filter(|line| line.trim().to_lowercase() != nullifier_hex)
@@ -94,7 +141,7 @@ fn remove_nullifier(path: &str, nullifier_hex: &str) -> Result<(), String> {
     if !out.is_empty() {
         out.push('\n');
     }
-    std::fs::write(path, out).map_err(|e| format!("write {path}: {e}"))
+    write_atomic(path, out.as_bytes())
 }
 
 fn append_nullifier(path: &str, nullifier_hex: &str) -> Result<(), String> {
@@ -258,5 +305,180 @@ mod tests {
         assert!(!store.is_spent(nul));
         assert!(!load_nullifiers(&path).unwrap().contains(nul));
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn tmp_dir(name: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "paymaster-nul-dir-{name}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dir_entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn write_atomic_cleans_up_temp_file_on_rename_error() {
+        let dir = tmp_dir("atomic-err");
+        let target_dir = dir.join("store");
+        std::fs::create_dir(&target_dir).unwrap();
+        let err = write_atomic(target_dir.to_str().unwrap(), b"d:t:aa\n").unwrap_err();
+        assert!(err.starts_with("write "), "got {err}");
+        assert_eq!(dir_entries(&dir), ["store"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_reserve_release_preserves_remaining_and_leaves_no_temp_files() {
+        let dir = tmp_dir("repeat-cycles");
+        let file = dir.join("nullifiers.txt");
+        let path = file.to_str().unwrap();
+
+        let mut store = NullifierStore::default();
+        store.open(path).unwrap();
+
+        // Releasing before any reserve is a clean no-op even when the file does not exist yet.
+        store.release("d:t:missing").unwrap();
+        assert!(dir_entries(&dir).is_empty());
+
+        for round in 0..20u32 {
+            let keep = format!("d:t:keep-{round}");
+            let drop_k = format!("d:t:drop-{round}");
+            assert!(store.reserve(&keep).unwrap());
+            assert!(store.reserve(&drop_k).unwrap());
+            store.release(&drop_k).unwrap();
+            assert_eq!(dir_entries(&dir), ["nullifiers.txt"]);
+            assert!(store.is_spent(&keep));
+            assert!(!store.is_spent(&drop_k));
+        }
+
+        let persisted = load_nullifiers(path).unwrap();
+        assert_eq!(persisted.len(), 20);
+        for round in 0..20u32 {
+            assert!(persisted.contains(&format!("d:t:keep-{round}")));
+            assert!(!persisted.contains(&format!("d:t:drop-{round}")));
+        }
+        assert_eq!(dir_entries(&dir), ["nullifiers.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arbitrary_reserve_release_reopen_sequences_match_model_and_leave_no_temp_files() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+        #[derive(Clone, Debug)]
+        enum Op {
+            Reserve(usize),
+            Release(usize),
+            ReopenFresh,
+            SwitchFile,
+        }
+
+        const KEYS: [&str; 8] = [
+            "s:t:aa",
+            "s:t:aa#1",
+            "s:t:aa@alice",
+            "s:t:bb",
+            "s:t:bb@bob",
+            "s:t:cc",
+            "s:t:dd",
+            "s:t:ee",
+        ];
+
+        let op_strategy = prop_oneof![
+            4 => (0..KEYS.len()).prop_map(Op::Reserve),
+            4 => (0..KEYS.len()).prop_map(Op::Release),
+            1 => Just(Op::ReopenFresh),
+            1 => Just(Op::SwitchFile),
+        ];
+        let ops_strategy = prop::collection::vec(op_strategy, 1..=25);
+
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases: 64,
+                failure_persistence: None,
+                ..Config::default()
+            },
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+
+        runner
+            .run(&ops_strategy, |ops| {
+                let dir = tmp_dir("prop-nullifiers");
+                let mut file_idx = 0usize;
+                let mut active = dir.join(format!("store-{file_idx}.txt"));
+                let mut store = NullifierStore::default();
+                store.open(active.to_str().unwrap()).unwrap();
+                let mut model = HashSet::new();
+
+                for op in ops {
+                    match op {
+                        Op::Reserve(idx) => {
+                            let k = KEYS[idx];
+                            let got = store.reserve(k).unwrap();
+                            let want = model.insert(k.to_owned());
+                            prop_assert_eq!(got, want);
+                            prop_assert!(store.is_spent(k));
+                        }
+                        Op::Release(idx) => {
+                            let k = KEYS[idx];
+                            model.remove(k);
+                            store.release(k).unwrap();
+                            prop_assert!(!store.is_spent(k));
+                            for entry in dir_entries(&dir) {
+                                prop_assert!(
+                                    !entry.contains(".tmp."),
+                                    "stray temp file left behind: {}",
+                                    entry
+                                );
+                            }
+                        }
+                        Op::ReopenFresh => {
+                            let mut reopened = NullifierStore::default();
+                            reopened.open(active.to_str().unwrap()).unwrap();
+                            store = reopened;
+                            for k in KEYS {
+                                prop_assert_eq!(store.is_spent(k), model.contains(k));
+                            }
+                        }
+                        Op::SwitchFile => {
+                            file_idx += 1;
+                            active = dir.join(format!("store-{file_idx}.txt"));
+                            store.open(active.to_str().unwrap()).unwrap();
+                            let on_disk = load_nullifiers(active.to_str().unwrap()).unwrap();
+                            prop_assert_eq!(&on_disk, &model);
+                        }
+                    }
+                }
+
+                let persisted = load_nullifiers(active.to_str().unwrap()).unwrap();
+                prop_assert_eq!(&persisted, &model);
+                for k in KEYS {
+                    prop_assert_eq!(store.is_spent(k), model.contains(k));
+                }
+                for entry in dir_entries(&dir) {
+                    prop_assert!(
+                        !entry.contains(".tmp."),
+                        "stray temp file left behind: {}",
+                        entry
+                    );
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+                Ok(())
+            })
+            .unwrap();
     }
 }

@@ -5,6 +5,8 @@
 //! does not apply. Both bodies state the zone's tree `depth`; one other than `TREE_DEPTH` is
 //! refused. The transport is a `HttpGet`; `UreqGet` (feature `http`) is the real one.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use crate::source::{Settlement, SourceError, ZoneProof, ZoneRoot, ZoneRoots, ZoneSource};
@@ -22,6 +24,12 @@ pub const MAX_ROOTS_WINDOW: u32 = 100;
 
 /// The largest zone reply read.
 pub const MAX_REPLY_BYTES: u64 = 4 << 20;
+
+/// Per-request HTTP timeout for the zone service's `UreqGet` transport.
+///
+/// The zone sits beside the service; exported unconditionally so the allocation client can
+/// enforce at compile time that its query budget exceeds this timeout plus libp2p overhead.
+pub const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub trait HttpGet: Send + Sync {
     /// `GET <base><path>`: the status and body of any reply, or why none came.
@@ -361,12 +369,8 @@ pub use transport::UreqGet;
 #[cfg(feature = "http")]
 mod transport {
     use std::io::Read;
-    use std::time::Duration;
 
-    use super::{HttpGet, HttpZone, MAX_REPLY_BYTES};
-
-    /// The zone is beside the service; the node waiting on the service gives up at 20 s.
-    const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+    use super::{HttpGet, HttpZone, HTTP_REQUEST_TIMEOUT, MAX_REPLY_BYTES};
 
     pub struct UreqGet {
         base: String,
@@ -377,7 +381,9 @@ mod transport {
         pub fn new(base_url: &str) -> Self {
             UreqGet {
                 base: base_url.trim_end_matches('/').to_owned(),
-                agent: ureq::AgentBuilder::new().timeout(REQUEST_TIMEOUT).build(),
+                agent: ureq::AgentBuilder::new()
+                    .timeout(HTTP_REQUEST_TIMEOUT)
+                    .build(),
             }
         }
     }
@@ -787,7 +793,9 @@ pub(crate) mod tests {
             });
         assert_eq!(
             down.roots(5).unwrap_err(),
-            SourceError::NotReady(format!("zone: GET /roots/21?registry={reg}: connection refused"))
+            SourceError::NotReady(format!(
+                "zone: GET /roots/21?registry={reg}: connection refused"
+            ))
         );
         let route_404 =
             HttpZone::with_transport(REGISTRY, |_: &str| -> Result<(u16, Vec<u8>), String> {
@@ -813,7 +821,9 @@ pub(crate) mod tests {
         );
         assert_eq!(
             garbled.merkle_proof(5).unwrap_err(),
-            SourceError::NotReady(format!("zone: GET /merkle_proof/5?registry={reg}: HTTP 500: lock"))
+            SourceError::NotReady(format!(
+                "zone: GET /merkle_proof/5?registry={reg}: HTTP 500: lock"
+            ))
         );
     }
 

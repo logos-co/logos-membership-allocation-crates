@@ -1,8 +1,11 @@
 //! The service side: a `ZoneSource` is the zone's tree data; `handle_request` answers one
 //! request frame from it.
 
-use crate::wire::{Head, Proof, Query, Request, Response, Root, Status};
-use crate::{MAX_REQUEST_BYTES, MAX_WINDOW_SIZE, PROOF_ROOT_WINDOW, PROTOCOL_VERSION, TREE_DEPTH};
+use crate::wire::{Head, HistoricalRoot, Proof, Query, Request, Response, Root, Status};
+use crate::{
+    MAX_HISTORY_ROOTS, MAX_REQUEST_BYTES, MAX_WINDOW_SIZE, PROOF_ROOT_WINDOW, PROTOCOL_VERSION,
+    TREE_DEPTH,
+};
 
 /// Where a batch stands on Bedrock, the zone's `channel_status`, least settled first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,6 +34,14 @@ pub struct ZoneRoot {
 pub struct ZoneRoots {
     /// Newest first.
     pub roots: Vec<ZoneRoot>,
+    pub head: Head,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoneHistoricalRoots {
+    /// Newest first.
+    pub roots: Vec<HistoricalRoot>,
+    pub truncated: bool,
     pub head: Head,
 }
 
@@ -64,6 +75,21 @@ pub trait ZoneSource: Send + Sync {
     fn roots(&self, window: u32) -> Result<ZoneRoots, SourceError>;
     /// The path of `leaf_index` at the zone's newest root.
     fn merkle_proof(&self, leaf_index: u64) -> Result<ZoneProof, SourceError>;
+    /// Canonical, non-superseded `adopted`/`finalized` roots covering
+    /// `[from_timestamp_ms, to_timestamp_ms]` plus the leading `leading_window` prior valid
+    /// roots active at `from_timestamp_ms`, newest first, capped at `limit`.
+    fn roots_in_range(
+        &self,
+        from_timestamp_ms: u64,
+        to_timestamp_ms: u64,
+        leading_window: u32,
+        limit: u32,
+    ) -> Result<ZoneHistoricalRoots, SourceError> {
+        let _ = (from_timestamp_ms, to_timestamp_ms, leading_window, limit);
+        Err(SourceError::NotReady(
+            "historical root queries are not supported by this zone source".into(),
+        ))
+    }
 }
 
 /// The valid-root window: the newest roots of batches that are adopted or finalized and not
@@ -97,6 +123,8 @@ fn refusal(request_id: String, status: Status, message: String, head: Option<Hea
         request_id,
         status,
         roots: Vec::new(),
+        historical_roots: Vec::new(),
+        truncated: false,
         proof: None,
         head,
         message: Some(message),
@@ -158,22 +186,37 @@ fn respond<'a>(buf: &[u8], find: impl Fn(&[u8; 32]) -> Option<&'a dyn ZoneSource
     let answered = match req.query {
         Query::Roots { window_size } => roots_answer(source, window_size),
         Query::MerkleProof { leaf_index } => proof_answer(source, leaf_index),
+        Query::RootsInRange {
+            from_timestamp_ms,
+            to_timestamp_ms,
+            leading_window,
+        } => roots_in_range_answer(source, from_timestamp_ms, to_timestamp_ms, leading_window),
     };
     match answered {
-        Ok((roots, proof, head)) => Response {
+        Ok(ok) => Response {
             version: PROTOCOL_VERSION,
             request_id: req.request_id,
             status: Status::Ok,
-            roots,
-            proof,
-            head: Some(head),
+            roots: ok.roots,
+            historical_roots: ok.historical_roots,
+            truncated: ok.truncated,
+            proof: ok.proof,
+            head: Some(ok.head),
             message: None,
         },
         Err((status, message, head)) => refusal(req.request_id, status, message, head),
     }
 }
 
-type Answered = Result<(Vec<Root>, Option<Proof>, Head), (Status, String, Option<Head>)>;
+struct OkAnswer {
+    roots: Vec<Root>,
+    historical_roots: Vec<HistoricalRoot>,
+    truncated: bool,
+    proof: Option<Proof>,
+    head: Head,
+}
+
+type Answered = Result<OkAnswer, (Status, String, Option<Head>)>;
 
 fn from_source(e: &SourceError) -> (Status, String, Option<Head>) {
     let (status, message) = e.status();
@@ -194,7 +237,44 @@ fn roots_answer(source: &dyn ZoneSource, window_size: u32) -> Answered {
             Some(zone.head),
         ));
     }
-    Ok((roots, None, zone.head))
+    Ok(OkAnswer {
+        roots,
+        historical_roots: Vec::new(),
+        truncated: false,
+        proof: None,
+        head: zone.head,
+    })
+}
+
+fn roots_in_range_answer(
+    source: &dyn ZoneSource,
+    from_timestamp_ms: u64,
+    to_timestamp_ms: u64,
+    leading_window: u32,
+) -> Answered {
+    if from_timestamp_ms > to_timestamp_ms {
+        return Err((
+            Status::BadRequest,
+            "from_timestamp_ms must be less than or equal to to_timestamp_ms".into(),
+            None,
+        ));
+    }
+    let window = leading_window.min(MAX_WINDOW_SIZE);
+    let zone = source
+        .roots_in_range(
+            from_timestamp_ms,
+            to_timestamp_ms,
+            window,
+            MAX_HISTORY_ROOTS,
+        )
+        .map_err(|e| from_source(&e))?;
+    Ok(OkAnswer {
+        roots: Vec::new(),
+        historical_roots: zone.roots,
+        truncated: zone.truncated,
+        proof: None,
+        head: zone.head,
+    })
 }
 
 fn proof_answer(source: &dyn ZoneSource, leaf_index: u64) -> Answered {
@@ -231,7 +311,13 @@ fn proof_answer(source: &dyn ZoneSource, leaf_index: u64) -> Answered {
             Some(zone.head),
         ));
     }
-    Ok((Vec::new(), Some(zone.proof), zone.head))
+    Ok(OkAnswer {
+        roots: Vec::new(),
+        historical_roots: Vec::new(),
+        truncated: false,
+        proof: Some(zone.proof),
+        head: zone.head,
+    })
 }
 
 #[cfg(test)]

@@ -13,6 +13,13 @@ pub enum Query {
     Roots { window_size: u32 },
     /// The Merkle path of one leaf at a valid root.
     MerkleProof { leaf_index: u64 },
+    /// Canonical, non-superseded roots valid over `[from_timestamp_ms, to_timestamp_ms]` plus
+    /// the leading `leading_window` prior valid roots active at `from_timestamp_ms`.
+    RootsInRange {
+        from_timestamp_ms: u64,
+        to_timestamp_ms: u64,
+        leading_window: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +87,22 @@ pub struct Root {
     pub to_lez_block_id: u64,
     /// The batch that produced this root removed a leaf.
     pub has_removal: bool,
+}
+
+/// One canonical, non-superseded historical root valid over
+/// `[from_timestamp_ms, to_timestamp_ms]` (LEZ block timestamps in ms).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoricalRoot {
+    /// 32 bytes, little-endian.
+    pub root: [u8; 32],
+    /// The newest LEZ block a valid batch carrying this root covers.
+    pub to_lez_block_id: u64,
+    pub from_timestamp_ms: u64,
+    pub to_timestamp_ms: u64,
+    /// The batch that produced this root removed a leaf.
+    pub has_removal: bool,
+    /// Whether the producing batch is finalized on Bedrock (`false` = adopted).
+    pub finalized: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +186,10 @@ pub struct Response {
     /// `Ok` to a roots query: newest first, cut after the newest root whose batch removes a
     /// leaf. Empty otherwise.
     pub roots: Vec<Root>,
+    /// `Ok` to a `RootsInRange` query: newest first. Empty otherwise.
+    pub historical_roots: Vec<HistoricalRoot>,
+    /// `true` when `historical_roots` was capped at `MAX_HISTORY_ROOTS`.
+    pub truncated: bool,
     /// `Ok` to a proof query. `None` otherwise.
     pub proof: Option<Proof>,
     /// Set on every `Ok`, and on a refusal when the service knows it.
@@ -230,6 +257,16 @@ impl Request {
                 put_varint_field(&mut inner, 1, leaf_index);
                 put_len_field(&mut out, 5, &inner);
             }
+            Query::RootsInRange {
+                from_timestamp_ms,
+                to_timestamp_ms,
+                leading_window,
+            } => {
+                put_varint_field(&mut inner, 1, from_timestamp_ms);
+                put_varint_field(&mut inner, 2, to_timestamp_ms);
+                put_varint_field(&mut inner, 3, u64::from(leading_window));
+                put_len_field(&mut out, 6, &inner);
+            }
         }
         out
     }
@@ -263,6 +300,25 @@ impl Request {
                         Ok(())
                     })?;
                     query = Some(Query::MerkleProof { leaf_index });
+                }
+                6 => {
+                    let mut from_timestamp_ms = 0;
+                    let mut to_timestamp_ms = 0;
+                    let mut leading_window = 0;
+                    fields(bytes(v, "roots_in_range")?, |f, v| {
+                        match f {
+                            1 => from_timestamp_ms = varint(v, "from_timestamp_ms")?,
+                            2 => to_timestamp_ms = varint(v, "to_timestamp_ms")?,
+                            3 => leading_window = varint32(v, "leading_window")?,
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    query = Some(Query::RootsInRange {
+                        from_timestamp_ms,
+                        to_timestamp_ms,
+                        leading_window,
+                    });
                 }
                 _ => {}
             }
@@ -319,6 +375,50 @@ impl Root {
         })?;
         if !have_root {
             return Err("roots[]: missing root".into());
+        }
+        Ok(m)
+    }
+}
+
+impl HistoricalRoot {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_len_field(&mut out, 1, &self.root);
+        put_varint_field(&mut out, 2, self.to_lez_block_id);
+        put_varint_field(&mut out, 3, self.from_timestamp_ms);
+        put_varint_field(&mut out, 4, self.to_timestamp_ms);
+        put_varint_field(&mut out, 5, u64::from(self.has_removal));
+        put_varint_field(&mut out, 6, u64::from(self.finalized));
+        out
+    }
+
+    fn decode(buf: &[u8]) -> Result<HistoricalRoot, String> {
+        let mut m = HistoricalRoot {
+            root: [0; 32],
+            to_lez_block_id: 0,
+            from_timestamp_ms: 0,
+            to_timestamp_ms: 0,
+            has_removal: false,
+            finalized: false,
+        };
+        let mut have_root = false;
+        fields(buf, |field, v| {
+            match field {
+                1 => {
+                    m.root = bytes32(v, "historical_roots.root")?;
+                    have_root = true;
+                }
+                2 => m.to_lez_block_id = varint(v, "historical_roots.to_lez_block_id")?,
+                3 => m.from_timestamp_ms = varint(v, "historical_roots.from_timestamp_ms")?,
+                4 => m.to_timestamp_ms = varint(v, "historical_roots.to_timestamp_ms")?,
+                5 => m.has_removal = varint(v, "historical_roots.has_removal")? != 0,
+                6 => m.finalized = varint(v, "historical_roots.finalized")? != 0,
+                _ => {}
+            }
+            Ok(())
+        })?;
+        if !have_root {
+            return Err("historical_roots[]: missing root".into());
         }
         Ok(m)
     }
@@ -406,6 +506,12 @@ impl Response {
         if let Some(m) = &self.message {
             put_len_field(&mut out, 7, m.as_bytes());
         }
+        for r in &self.historical_roots {
+            put_len_field(&mut out, 8, &r.encode());
+        }
+        if self.truncated {
+            put_varint_field(&mut out, 9, 1);
+        }
         out
     }
 
@@ -414,6 +520,8 @@ impl Response {
         let mut request_id = String::new();
         let mut status = None;
         let mut roots = Vec::new();
+        let mut historical_roots = Vec::new();
+        let mut truncated = false;
         let (mut proof, mut head, mut message) = (None, None, None);
         fields(buf, |field, v| {
             match field {
@@ -424,6 +532,8 @@ impl Response {
                 5 => proof = Some(Proof::decode(bytes(v, "proof")?)?),
                 6 => head = Some(Head::decode(bytes(v, "head")?)?),
                 7 => message = Some(string(v, "message")?),
+                8 => historical_roots.push(HistoricalRoot::decode(bytes(v, "historical_roots")?)?),
+                9 => truncated = varint(v, "truncated")? != 0,
                 _ => {}
             }
             Ok(())
@@ -434,6 +544,8 @@ impl Response {
             request_id,
             status: Status::from_wire(status).ok_or_else(|| format!("unknown status {status}"))?,
             roots,
+            historical_roots,
+            truncated,
             proof,
             head,
             message,
@@ -484,6 +596,8 @@ mod tests {
             request_id: "a".into(),
             status,
             roots: Vec::new(),
+            historical_roots: Vec::new(),
+            truncated: false,
             proof: None,
             head: None,
             message: None,
@@ -733,5 +847,40 @@ mod tests {
         zero.rate_commitment = [0; 32];
         assert_eq!(zero.check(5).unwrap_err(), "the leaf is zero");
         assert_eq!(path(vec![1; 65]).leaf_index(), None);
+    }
+
+    #[test]
+    fn roots_in_range_request_and_response_round_trip() {
+        let req = request(Query::RootsInRange {
+            from_timestamp_ms: 1_700_000_000_000,
+            to_timestamp_ms: 1_700_003_600_000,
+            leading_window: 5,
+        });
+        assert_eq!(Request::decode(&req.encode()).unwrap(), req);
+
+        let r = Response {
+            historical_roots: vec![
+                HistoricalRoot {
+                    root: [0xAA; 32],
+                    to_lez_block_id: 250,
+                    from_timestamp_ms: 1_700_000_000_000,
+                    to_timestamp_ms: 1_700_002_000_000,
+                    has_removal: true,
+                    finalized: false,
+                },
+                HistoricalRoot {
+                    root: [0xBB; 32],
+                    to_lez_block_id: 100,
+                    from_timestamp_ms: 1_699_999_000_000,
+                    to_timestamp_ms: 1_700_000_000_000,
+                    has_removal: false,
+                    finalized: true,
+                },
+            ],
+            truncated: true,
+            head: Some(head()),
+            ..response(Status::Ok)
+        };
+        assert_eq!(Response::decode(&r.encode()).unwrap(), r);
     }
 }

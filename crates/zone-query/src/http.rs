@@ -9,9 +9,11 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::source::{Settlement, SourceError, ZoneProof, ZoneRoot, ZoneRoots, ZoneSource};
-use crate::wire::{Head, Proof};
-use crate::TREE_DEPTH;
+use crate::source::{
+    Settlement, SourceError, ZoneHistoricalRoots, ZoneProof, ZoneRoot, ZoneRoots, ZoneSource,
+};
+use crate::wire::{Head, HistoricalRoot, Proof};
+use crate::{MAX_HISTORY_ROOTS, TREE_DEPTH};
 
 /// A zone whose head block is older than this is stale: `not_ready`.
 pub const DEFAULT_MAX_HEAD_AGE_MS: u64 = 15 * 60 * 1000;
@@ -176,6 +178,37 @@ impl<G: HttpGet> ZoneSource for HttpZone<G> {
             head,
         })
     }
+
+    fn roots_in_range(
+        &self,
+        from_timestamp_ms: u64,
+        to_timestamp_ms: u64,
+        leading_window: u32,
+        limit: u32,
+    ) -> Result<ZoneHistoricalRoots, SourceError> {
+        let limit = limit.min(MAX_HISTORY_ROOTS);
+        let path = format!(
+            "/roots/history?registry={}&from_ms={from_timestamp_ms}&to_ms={to_timestamp_ms}&window={leading_window}&limit={limit}",
+            hex::encode(self.registry)
+        );
+        let (status, body) = self.get_json(&path)?;
+        let body = match (status, body) {
+            (200, Some(body)) => body,
+            (200, None) => return Err(not_ready(format!("zone: GET {path}: not JSON"))),
+            (status, body) => {
+                return Err(not_ready(format!(
+                    "zone: GET {path}: HTTP {status}{}",
+                    zone_error(body.as_ref())
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_default()
+                )))
+            }
+        };
+        let zone = roots_history_from_json(&body)
+            .map_err(|e| not_ready(format!("zone: GET {path}: {e}")))?;
+        self.fresh(&zone.head)?;
+        Ok(zone)
+    }
 }
 
 fn hex32(v: Option<&Value>, what: &str) -> Result<[u8; 32], String> {
@@ -291,6 +324,56 @@ pub fn roots_from_json(body: &Value) -> Result<ZoneRoots, String> {
         .map(|(i, run)| root_from_run(run).map_err(|e| format!("roots[{i}].{e}")))
         .collect::<Result<_, _>>()?;
     Ok(ZoneRoots { roots, head })
+}
+
+fn historical_root_from_json(entry: &Value) -> Result<HistoricalRoot, String> {
+    let root = hex32(entry.get("root"), "root")?;
+    let to_lez_block_id = uint(entry, "to_lez_block_id")?;
+    let from_timestamp_ms = uint(entry, "from_timestamp_ms")?;
+    let to_timestamp_ms = uint(entry, "to_timestamp_ms")?;
+    if from_timestamp_ms > to_timestamp_ms {
+        return Err("from_timestamp_ms is after to_timestamp_ms".into());
+    }
+    let has_removal = entry
+        .get("has_removal")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "has_removal: expected a boolean".to_owned())?;
+    let finalized = match entry.get("channel_status").and_then(Value::as_str) {
+        Some("finalized") => true,
+        Some("adopted") => false,
+        Some(other) => return Err(format!("channel_status: unexpected {other:?}")),
+        None => return Err("channel_status: expected a string".into()),
+    };
+    Ok(HistoricalRoot {
+        root,
+        to_lez_block_id,
+        from_timestamp_ms,
+        to_timestamp_ms,
+        has_removal,
+        finalized,
+    })
+}
+
+/// The `/roots/history` body.
+pub fn roots_history_from_json(body: &Value) -> Result<ZoneHistoricalRoots, String> {
+    let head = head_from_json(body)?;
+    depth(body, "")?;
+    let truncated = match body.get("truncated") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "truncated: expected a boolean".to_owned())?,
+    };
+    let roots = array(body, "roots")?
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| historical_root_from_json(entry).map_err(|e| format!("roots[{i}].{e}")))
+        .collect::<Result<_, _>>()?;
+    Ok(ZoneHistoricalRoots {
+        roots,
+        truncated,
+        head,
+    })
 }
 
 /// Why a membership's leaf left the tree (`in_tree` false): its `ended` (`slash`, `erase`), or
@@ -943,5 +1026,108 @@ pub(crate) mod tests {
             prefix[0], 0x16,
             "expected TLS Handshake record (0x16), got {prefix:?}"
         );
+    }
+
+    #[test]
+    fn roots_in_range_queries_zone_history_and_validates_entries() {
+        let reg = hex::encode(REGISTRY);
+        let head_ts = 1_800_000_000_000u64;
+        let zone = HttpZone::with_transport(REGISTRY, move |path: &str| {
+            assert_eq!(
+                path,
+                format!(
+                    "/roots/history?registry={reg}&from_ms=1799990000000&to_ms=1799999000000&window=5&limit=500"
+                )
+            );
+            let body = serde_json::json!({
+                "tree_id": "11".repeat(32),
+                "depth": TREE_DEPTH,
+                "from_ms": 1_799_990_000_000u64,
+                "to_ms": 1_799_999_000_000u64,
+                "window": 5,
+                "truncated": false,
+                "roots": [
+                    {
+                        "root": "aa".repeat(32),
+                        "from_lez_block_id": 101,
+                        "to_lez_block_id": 120,
+                        "from_timestamp_ms": 1_799_995_000_000u64,
+                        "to_timestamp_ms": 1_800_000_000_000u64,
+                        "has_removal": true,
+                        "channel_status": "adopted",
+                        "l1_slot": null
+                    },
+                    {
+                        "root": "bb".repeat(32),
+                        "from_lez_block_id": 50,
+                        "to_lez_block_id": 100,
+                        "from_timestamp_ms": 1_799_985_000_000u64,
+                        "to_timestamp_ms": 1_799_995_000_000u64,
+                        "has_removal": false,
+                        "channel_status": "finalized",
+                        "l1_slot": 5000
+                    }
+                ],
+                "slashed": [],
+                "head": {
+                    "lez_block_id": 125,
+                    "lez_timestamp_ms": head_ts,
+                    "root": "aa".repeat(32)
+                }
+            });
+            Ok((200, serde_json::to_vec(&body).unwrap()))
+        })
+        .clock(|| 1_800_000_000_000u64);
+
+        let resp = ask(
+            &zone,
+            Query::RootsInRange {
+                from_timestamp_ms: 1_799_990_000_000,
+                to_timestamp_ms: 1_799_999_000_000,
+                leading_window: 5,
+            },
+        );
+        assert_eq!(resp.status, Status::Ok);
+        assert!(!resp.truncated);
+        assert_eq!(resp.historical_roots.len(), 2);
+        assert_eq!(resp.historical_roots[0].root, [0xAA; 32]);
+        assert!(resp.historical_roots[0].has_removal);
+        assert!(!resp.historical_roots[0].finalized);
+        assert_eq!(resp.historical_roots[1].root, [0xBB; 32]);
+        assert!(!resp.historical_roots[1].has_removal);
+        assert!(resp.historical_roots[1].finalized);
+
+        // Inverted range is rejected with BadRequest before hitting HTTP.
+        let bad = ask(
+            &zone,
+            Query::RootsInRange {
+                from_timestamp_ms: 2_000,
+                to_timestamp_ms: 1_000,
+                leading_window: 5,
+            },
+        );
+        assert_eq!(bad.status, Status::BadRequest);
+
+        // HTTP 503 (e.g. pre-upgrade zone needing REBUILD_TREE=true) maps to NotReady.
+        let rebuilding = HttpZone::with_transport(REGISTRY, |_: &str| {
+            Ok((
+                503,
+                serde_json::to_vec(&serde_json::json!({"error": "REBUILD_TREE=true"})).unwrap(),
+            ))
+        });
+        let not_ready = ask(
+            &rebuilding,
+            Query::RootsInRange {
+                from_timestamp_ms: 1_000,
+                to_timestamp_ms: 2_000,
+                leading_window: 5,
+            },
+        );
+        assert_eq!(not_ready.status, Status::NotReady);
+        assert!(not_ready
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("REBUILD_TREE=true"));
     }
 }

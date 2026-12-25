@@ -1268,7 +1268,8 @@ mod tests {
             VerifyRegistry::new()
                 .scheme(auth_vectors::scheme::Peer)
                 .authoriser(auth_vectors::authoriser::Any)
-                .authoriser(auth_vectors::authoriser::Allowlist),
+                .authoriser(auth_vectors::authoriser::Allowlist)
+                .authoriser(auth_vectors::authoriser::Voucher),
         ))
     }
 
@@ -1999,5 +2000,108 @@ mod tests {
         assert_eq!(refusal(&ask(&e, "r4", "a", "x")).0, "unconfigured");
 
         lp::fake::clear();
+    }
+
+    #[test]
+    fn peer_voucher_end_to_end_enforces_max_uses_rollback_settled_and_rejections() {
+        use auth_vectors::authoriser::voucher::{issue_voucher, issuer_pubkey_hex};
+
+        let store = tmp("peer-voucher-e2e");
+        let issuer_sk = [0x77; 32];
+        let other_sk = [0x88; 32];
+        let issuer_pk = issuer_pubkey_hex(&issuer_sk).unwrap();
+        let vid_ok = [0x10; 16];
+        let vid_revoked = [0x20; 16];
+        let vid_expired = [0x30; 16];
+
+        let voucher_ok = issue_voucher(&issuer_sk, "alloc-aud", vid_ok, 0, 2).unwrap();
+        let voucher_revoked = issue_voucher(&issuer_sk, "alloc-aud", vid_revoked, 0, 2).unwrap();
+        let voucher_expired = issue_voucher(&issuer_sk, "alloc-aud", vid_expired, 1, 2).unwrap();
+        let voucher_wrong_aud = issue_voucher(&issuer_sk, "other-aud", vid_ok, 0, 2).unwrap();
+        let voucher_wrong_issuer = issue_voucher(&other_sk, "alloc-aud", vid_ok, 0, 2).unwrap();
+        let mut voucher_tampered = voucher_ok.clone();
+        voucher_tampered[92] ^= 0x01;
+
+        lp::fake::install(Box::new(|_, m, a| match m {
+            "mountProtocol" => Err("refused in test".into()),
+            "submit" if a[0] == "acct:bob/full" => Ok(json!({ "error": "full" })),
+            "submit" => Ok(json!({ "landed": a[0] })),
+            m => Err(format!("unscripted {m}")),
+        }));
+
+        let e = peer_engine();
+        let args = json!({
+            "scope": SCOPE,
+            "advertise": false,
+            "consumedNullifiersPath": store,
+            "authVerifiers": {
+                "peer-voucher": {
+                    "config": {
+                        "issuers": [issuer_pk],
+                        "audience": "alloc-aud",
+                        "revoked": [hex::encode(vid_revoked)],
+                    }
+                }
+            },
+        });
+        assert_eq!(
+            serve(&e, &args).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let send_voucher = |id: &str, peer: &str, what: &str, payload: &[u8]| {
+            let mut req = request(id, "peer-voucher", what);
+            req.authentication_payload = payload.to_vec();
+            let frame = e.handle_request(&req.encode(), Some(peer));
+            SponsorResponse::decode(&frame).unwrap()
+        };
+
+        // Claimant 1 succeeds (slot 1 of 2).
+        assert_eq!(
+            grant(&send_voucher("r1", PEER, "acct:alice/1", &voucher_ok))["landed"],
+            "acct:alice/1"
+        );
+        // Retry by claimant 1 hits settled() without burning a slot.
+        assert_eq!(
+            grant(&send_voucher("r2", PEER, "done-before", &voucher_ok)),
+            json!("settled")
+        );
+        // NotSubmitted rolls back the slot so claimant 2 can still succeed.
+        let not_sub = send_voucher("r3", OTHER_PEER, "acct:bob/full", &voucher_ok);
+        assert_eq!(not_sub.status, Status::NotSubmitted);
+        assert_eq!(
+            grant(&send_voucher("r4", OTHER_PEER, "acct:bob/1", &voucher_ok))["landed"],
+            "acct:bob/1"
+        );
+        // 3rd distinct claimant is refused with credential_used.
+        assert_eq!(
+            refusal(&send_voucher("r5", PEER, "acct:carol/1", &voucher_ok)).0,
+            "credential_used"
+        );
+
+        // Expired, revoked, wrong audience, wrong issuer, and tampered bytes are all rejected.
+        assert_eq!(
+            refusal(&send_voucher("r6", PEER, "x", &voucher_expired)),
+            ("auth_rejected", "voucher has expired")
+        );
+        assert_eq!(
+            refusal(&send_voucher("r7", PEER, "x", &voucher_revoked)),
+            ("auth_rejected", "voucher has been revoked")
+        );
+        assert_eq!(
+            refusal(&send_voucher("r8", PEER, "x", &voucher_wrong_aud)),
+            ("auth_rejected", "voucher signature invalid")
+        );
+        assert_eq!(
+            refusal(&send_voucher("r9", PEER, "x", &voucher_wrong_issuer)),
+            ("auth_rejected", "voucher signature invalid")
+        );
+        assert_eq!(
+            refusal(&send_voucher("r10", PEER, "x", &voucher_tampered)),
+            ("auth_rejected", "voucher signature invalid")
+        );
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
     }
 }

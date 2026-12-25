@@ -78,6 +78,9 @@ pub trait Authoriser: Send + Sync {
         let _ = ev;
         id.canonical()
     }
+    fn max_uses(&self, _cfg: &dyn Any, _id: &dyn Identity, _ev: &dyn Any) -> Option<u32> {
+        None
+    }
 }
 
 pub trait Claimant: Send + Sync {

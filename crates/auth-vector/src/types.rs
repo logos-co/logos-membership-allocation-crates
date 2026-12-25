@@ -3,6 +3,7 @@ use serde_json::Value;
 
 pub const PRODUCE_METHOD: &str = "produce_auth";
 pub const VERIFY_METHOD: &str = "verify_auth";
+pub const OUTCOME_METHOD: &str = "on_auth_outcome";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProduceRequest {
@@ -62,6 +63,8 @@ pub struct Verdict {
     pub identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<u32>,
 }
 
 impl Verdict {
@@ -76,6 +79,7 @@ impl Verdict {
             nullifier,
             identity: Some(identity.into()),
             scheme: Some(scheme.into()),
+            max_uses: None,
         }
     }
     pub fn reject(reason: impl Into<String>) -> Self {
@@ -85,8 +89,55 @@ impl Verdict {
             nullifier: None,
             identity: None,
             scheme: None,
+            max_uses: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllocationOutcome {
+    Granted,
+    Released,
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutcomeNotification {
+    pub outcome: AllocationOutcome,
+    pub auth_type: String,
+    pub domain: String,
+    pub scope: String,
+    pub action_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nullifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct OutcomeNotificationRef<'a> {
+    pub outcome: AllocationOutcome,
+    pub auth_type: &'a str,
+    pub domain: &'a str,
+    pub scope: &'a str,
+    pub action_hex: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nullifier: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'a str>,
 }
 
 pub fn namespaced_nullifier(scope: &str, auth_type: &str, nullifier: &str) -> String {
@@ -244,6 +295,87 @@ mod tests {
         assert_eq!(
             namespaced_nullifier("cfg1", "eth-allowlist", "0xab"),
             "cfg1:eth-allowlist:0xab"
+        );
+    }
+
+    #[test]
+    fn verdict_max_uses_defaults_to_none_and_round_trips() {
+        let without = serde_json::json!({ "ok": true, "nullifier": "n" });
+        let parsed = parse_verdict(&without).unwrap();
+        assert_eq!(parsed.max_uses, None);
+        assert!(serde_json::to_value(&parsed)
+            .unwrap()
+            .get("max_uses")
+            .is_none());
+
+        let mut with_uses = Verdict::accept("0xabc", "eth", Some("n".into()));
+        with_uses.max_uses = Some(5);
+        let serialized = serde_json::to_value(&with_uses).unwrap();
+        assert_eq!(serialized["max_uses"], serde_json::json!(5));
+        assert_eq!(parse_verdict(&serialized).unwrap(), with_uses);
+    }
+
+    #[test]
+    fn outcome_notification_round_trips_and_matches_ref() {
+        let grant = serde_json::json!({ "leafIndex": 7, "txHash": "0x1234" });
+        for (outcome, expected_str) in [
+            (AllocationOutcome::Granted, "granted"),
+            (AllocationOutcome::Released, "released"),
+            (AllocationOutcome::Unconfirmed, "unconfirmed"),
+        ] {
+            assert_eq!(serde_json::to_value(outcome).unwrap(), expected_str);
+            let owned = OutcomeNotification {
+                outcome,
+                auth_type: "invite".into(),
+                domain: "rln-membership".into(),
+                scope: "cfg1".into(),
+                action_hex: "aa".into(),
+                nullifier: Some("n1".into()),
+                identity: Some("id1".into()),
+                scheme: Some("eth".into()),
+                grant: (outcome == AllocationOutcome::Granted).then(|| grant.clone()),
+                reason: (outcome != AllocationOutcome::Granted).then(|| "failed".into()),
+            };
+            let borrowed = OutcomeNotificationRef {
+                outcome,
+                auth_type: "invite",
+                domain: "rln-membership",
+                scope: "cfg1",
+                action_hex: "aa",
+                nullifier: Some("n1"),
+                identity: Some("id1"),
+                scheme: Some("eth"),
+                grant: (outcome == AllocationOutcome::Granted).then_some(&grant),
+                reason: (outcome != AllocationOutcome::Granted).then_some("failed"),
+            };
+            assert_eq!(
+                serde_json::to_string(&borrowed).unwrap(),
+                serde_json::to_string(&owned).unwrap()
+            );
+            let v = serde_json::to_value(&owned).unwrap();
+            let back: OutcomeNotification = serde_json::from_value(v).unwrap();
+            assert_eq!(back, owned);
+        }
+
+        let minimal = OutcomeNotification {
+            outcome: AllocationOutcome::Released,
+            auth_type: "t".into(),
+            domain: "d".into(),
+            scope: "s".into(),
+            action_hex: "00".into(),
+            nullifier: None,
+            identity: None,
+            scheme: None,
+            grant: None,
+            reason: None,
+        };
+        let v = serde_json::to_value(&minimal).unwrap();
+        for key in ["nullifier", "identity", "scheme", "grant", "reason"] {
+            assert!(v.get(key).is_none(), "{key} should be omitted");
+        }
+        assert_eq!(
+            serde_json::from_value::<OutcomeNotification>(v).unwrap(),
+            minimal
         );
     }
 }

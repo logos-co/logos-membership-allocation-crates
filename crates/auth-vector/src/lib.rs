@@ -20,6 +20,7 @@ pub use pieces::{
 };
 pub use registry::{dispatch_produce, dispatch_verify, ProduceRegistry, VerifyRegistry};
 pub use types::{
-    namespaced_nullifier, parse_produce_reply, parse_verdict, ProduceReply, ProduceRequest,
-    ProduceRequestRef, Verdict, VerifyRequest, VerifyRequestRef, PRODUCE_METHOD, VERIFY_METHOD,
+    namespaced_nullifier, parse_produce_reply, parse_verdict, AllocationOutcome,
+    OutcomeNotification, OutcomeNotificationRef, ProduceReply, ProduceRequest, ProduceRequestRef,
+    Verdict, VerifyRequest, VerifyRequestRef, OUTCOME_METHOD, PRODUCE_METHOD, VERIFY_METHOD,
 };

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use paymaster_wire::service_data;
 use serde_json::{json, Value};
 
-use crate::advert::{AdBoard, AdSpec, Advertiser};
+use crate::advert::{AdBoard, AdSpec};
 use crate::engine::Configured;
 use crate::live::{advertise_args, go_live, worker_loop, ServeState};
 use crate::lock;
@@ -77,7 +77,7 @@ impl<R: Responder> ReadOnly<R> {
             data,
             addrs: advertise_addrs,
         });
-        if let Some(advertiser) = go_live(
+        if go_live(
             state,
             &self.ads,
             R::CODEC,
@@ -86,23 +86,16 @@ impl<R: Responder> ReadOnly<R> {
             &mut reply,
         )? {
             let me = Arc::clone(self);
-            std::thread::spawn(move || me.worker_loop(advertiser));
+            std::thread::spawn(move || me.worker_loop());
         }
         Ok(reply)
     }
 
-    fn worker_loop(self: Arc<Self>, advertiser: Advertiser) {
+    fn worker_loop(self: Arc<Self>) {
         let handler = Arc::clone(&self);
         let handle: crate::live::Handler =
             Arc::new(move |req, peer_id| handler.handle_request(req, peer_id));
-        worker_loop(
-            R::NAME,
-            R::CODEC,
-            R::MAX_REQUEST_BYTES,
-            &self.ads,
-            advertiser,
-            &handle,
-        );
+        worker_loop(R::NAME, R::CODEC, R::MAX_REQUEST_BYTES, &self.ads, &handle);
     }
 
     pub fn handle_request(&self, request: &[u8], peer_id: Option<&str>) -> Vec<u8> {
@@ -188,7 +181,7 @@ mod tests {
 
         let mut serving = ServeState {
             mounted: true,
-            advertiser: None,
+            started: true,
         };
         *lock(&ro.ads.placed) = Some(spec(&data));
         lp::fake::install(Box::new(|_, m, _| Err(format!("unscripted {m}"))));

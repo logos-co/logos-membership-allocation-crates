@@ -23,10 +23,39 @@ struct Placed {
     peers: usize,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AdStatus {
+    pub(crate) advertised: bool,
+    pub(crate) advertised_to_peers: usize,
+    pub(crate) advertise_pending: bool,
+    pub(crate) last_advertise_error: Option<String>,
+    pub(crate) last_advertised_at: Option<u64>,
+    pub(crate) service_id: Option<String>,
+    pub(crate) service_data: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct AdBoard {
     pub(crate) wanted: Mutex<Option<AdSpec>>,
     pub(crate) placed: Mutex<Option<AdSpec>>,
+    pub(crate) status: Mutex<AdStatus>,
+    pub(crate) advertiser: Mutex<Advertiser>,
+}
+
+impl AdBoard {
+    pub(crate) fn status(&self) -> AdStatus {
+        let wanted = lock(&self.wanted).clone();
+        let placed = lock(&self.placed).clone();
+        let mut st = lock(&self.status).clone();
+        st.advertised = placed.is_some();
+        st.advertise_pending = wanted != placed;
+        st
+    }
+
+    pub(crate) fn stop(&self, service_id: &str) -> Result<(), String> {
+        *lock(&self.wanted) = None;
+        lock(&self.advertiser).reconcile(self, service_id, false, 0)
+    }
 }
 
 #[derive(Default)]
@@ -39,6 +68,13 @@ pub(crate) struct Advertiser {
 pub fn served_pairs<'a>(
     scopes: &'a [String],
     auth_verifiers: &'a HashMap<String, (Option<String>, Option<Value>)>,
+) -> Vec<(&'a str, &'a str)> {
+    served_pairs_for(scopes, auth_verifiers)
+}
+
+pub(crate) fn served_pairs_for<'a, V>(
+    scopes: &'a [String],
+    auth_verifiers: &'a HashMap<String, V>,
 ) -> Vec<(&'a str, &'a str)> {
     let mut types: Vec<&str> = auth_verifiers.keys().map(String::as_str).collect();
     types.sort_unstable();
@@ -79,41 +115,76 @@ impl Advertiser {
         renew: bool,
         peers: usize,
     ) -> Result<(), String> {
-        let wanted = {
-            let wanted = lock(&board.wanted);
-            if !renew && self.placed.as_ref().map(|p| &p.spec) == wanted.as_ref() {
-                return Ok(());
-            }
-            wanted.clone()
-        };
+        let wanted = lock(&board.wanted).clone();
+        if !renew && self.placed.as_ref().map(|p| &p.spec) == wanted.as_ref() {
+            let mut st = lock(&board.status);
+            st.advertised = self.placed.is_some();
+            st.advertised_to_peers = self.placed.as_ref().map_or(0, |p| p.peers);
+            st.advertise_pending = false;
+            st.last_advertise_error = None;
+            return Ok(());
+        }
         if self.placed.is_some() {
-            lp::call_libp2p(
+            if let Err(e) = lp::call_libp2p(
                 "discoStopAdvertising",
                 &json!([service_id]),
                 ADVERTISE_TIMEOUT_MS,
-            )
-            .map_err(|e| format!("discoStopAdvertising: {e}"))?;
+            ) {
+                let err = format!("discoStopAdvertising: {e}");
+                let mut st = lock(&board.status);
+                st.last_advertise_error = Some(err.clone());
+                st.advertise_pending = true;
+                return Err(err);
+            }
             self.placed = None;
             *lock(&board.placed) = None;
+            let mut st = lock(&board.status);
+            st.advertised = false;
+            st.advertised_to_peers = 0;
+            st.advertise_pending = wanted.is_some();
+            st.last_advertise_error = None;
+            st.service_id = None;
+            st.service_data = None;
         }
         if let Some(spec) = wanted {
             let at = lp::now_s();
             let seq_no = at.max(self.last_seq_no + 1);
             let record = match &spec.addrs {
-                Some(addrs) => create_xpr(service_id, addrs, &spec.data, seq_no)?,
+                Some(addrs) => match create_xpr(service_id, addrs, &spec.data, seq_no) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let mut st = lock(&board.status);
+                        st.last_advertise_error = Some(err.clone());
+                        st.advertise_pending = true;
+                        return Err(err);
+                    }
+                },
                 None => String::new(),
             };
-            lp::call_libp2p(
+            if let Err(e) = lp::call_libp2p(
                 "discoStartAdvertising",
                 &json!([service_id, spec.data.as_str(), record]),
                 ADVERTISE_TIMEOUT_MS,
-            )
-            .map_err(|e| format!("discoStartAdvertising: {e}"))?;
+            ) {
+                let err = format!("discoStartAdvertising: {e}");
+                let mut st = lock(&board.status);
+                st.last_advertise_error = Some(err.clone());
+                st.advertise_pending = true;
+                return Err(err);
+            }
             if spec.addrs.is_some() {
                 self.last_seq_no = seq_no;
             }
             self.peers_checked_at = at;
             *lock(&board.placed) = Some(spec.clone());
+            let mut st = lock(&board.status);
+            st.advertised = true;
+            st.advertised_to_peers = peers;
+            st.advertise_pending = false;
+            st.last_advertise_error = None;
+            st.last_advertised_at = Some(at);
+            st.service_id = Some(service_id.to_owned());
+            st.service_data = Some(spec.data.clone());
             self.placed = Some(Placed { spec, at, peers });
         }
         Ok(())
@@ -130,6 +201,7 @@ impl Advertiser {
                     renew |= p.peers == 0 && n > 0;
                     peers = n;
                     p.peers = n;
+                    lock(&board.status).advertised_to_peers = n;
                 }
             }
             renew |= p.spec.addrs.is_some() && now >= p.at + AD_REFRESH_S;

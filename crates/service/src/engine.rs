@@ -1,20 +1,24 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use auth_vector::{AuthType, Verdict, VerifyRegistry, VerifyRequest, VerifyRequestRef};
+use auth_vector::{
+    AllocationOutcome, AuthType, OutcomeNotificationRef, Verdict, VerifyRegistry, VerifyRequest,
+    VerifyRequestRef,
+};
 use paymaster_lp as lp;
 use paymaster_wire::envelope::{SponsorRequest, SponsorResponse, Status};
 use paymaster_wire::service_data;
 use serde_json::{json, Value};
 
-use crate::advert::{served_pairs, AdBoard, AdSpec, Advertiser};
+use crate::advert::{served_pairs_for, AdBoard, AdSpec};
 use crate::live::{advertise_args, go_live, worker_loop, ServeState};
 use crate::lock;
 use crate::nullifiers::NullifierStore;
 
 const AUTH_VERIFY_TIMEOUT_MS: i32 = 30_000;
+const AUTH_OUTCOME_TIMEOUT_MS: i32 = 5_000;
 const MAX_IN_FLIGHT_STREAMS: usize = 32;
 pub const DEFAULT_CONFIRM_BUDGET_S: u64 = 150;
 pub const DEFAULT_MAX_EXEC_QUEUE: usize = 4;
@@ -136,13 +140,31 @@ pub trait Service: Send + Sync + 'static {
         confirm_budget_s: u64,
     ) -> Result<Self::Grant, ExecError>;
     fn encode_grant(&self, grant: &Self::Grant) -> Vec<u8>;
+    fn grant_metadata(&self, _grant: &Self::Grant) -> Option<Value> {
+        None
+    }
+}
+
+struct VerifierEntry {
+    module: Option<String>,
+    config: Option<Value>,
+    notify_outcome: bool,
 }
 
 struct Served<C> {
     service: C,
+    scopes: Vec<String>,
     confirm_budget_s: u64,
     max_exec_queue: usize,
-    auth_verifiers: HashMap<String, (Option<String>, Option<Value>)>,
+    auth_verifiers: HashMap<String, VerifierEntry>,
+}
+
+#[derive(Default)]
+struct Stats {
+    granted: AtomicU64,
+    refused: AtomicU64,
+    not_submitted: AtomicU64,
+    unconfirmed: AtomicU64,
 }
 
 pub struct Engine<S: Service> {
@@ -152,6 +174,8 @@ pub struct Engine<S: Service> {
     nullifiers: Mutex<NullifierStore>,
     executing: Mutex<()>,
     exec_queued: AtomicUsize,
+    mounted: AtomicBool,
+    stats: Stats,
     ads: AdBoard,
 }
 
@@ -183,6 +207,57 @@ enum Outcome<G> {
     Unconfirmed(String),
 }
 
+struct OutcomeHook<'a> {
+    module: &'a str,
+    auth_type: &'a str,
+    scope: &'a str,
+    action_hex: String,
+    nullifier: Option<String>,
+    identity: Option<String>,
+    scheme: Option<String>,
+}
+
+fn notify_outcome(
+    service_name: &str,
+    domain: &str,
+    hook: &OutcomeHook<'_>,
+    outcome: AllocationOutcome,
+    grant: Option<&Value>,
+    reason: Option<&str>,
+) {
+    let note = OutcomeNotificationRef {
+        outcome,
+        auth_type: hook.auth_type,
+        domain,
+        scope: hook.scope,
+        action_hex: &hook.action_hex,
+        nullifier: hook.nullifier.as_deref(),
+        identity: hook.identity.as_deref(),
+        scheme: hook.scheme.as_deref(),
+        grant,
+        reason,
+    };
+    match serde_json::to_string(&note) {
+        Ok(payload) => {
+            if let Err(e) = lp::call_module_json(
+                hook.module,
+                auth_vector::OUTCOME_METHOD,
+                &json!([payload]),
+                AUTH_OUTCOME_TIMEOUT_MS,
+            ) {
+                eprintln!(
+                    "{service_name}: {} to {} failed: {e}",
+                    auth_vector::OUTCOME_METHOD,
+                    hook.module
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("{service_name}: serialize outcome notification: {e}");
+        }
+    }
+}
+
 fn ask_verifier(module: &str, req: &VerifyRequestRef<'_>) -> Result<Verdict, String> {
     let verify_json = serde_json::to_string(req).map_err(|e| format!("verify request: {e}"))?;
     let reply = lp::call_module_json(
@@ -207,6 +282,8 @@ impl<S: Service> Engine<S> {
             nullifiers: Mutex::default(),
             executing: Mutex::new(()),
             exec_queued: AtomicUsize::new(0),
+            mounted: AtomicBool::new(false),
+            stats: Stats::default(),
             ads: AdBoard::default(),
         }
     }
@@ -241,24 +318,40 @@ impl<S: Service> Engine<S> {
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| *n >= 1 && *n <= MAX_IN_FLIGHT_STREAMS)
                 .ok_or_else(|| {
-                    format!("maxQueueDepth must be an integer between 1 and {MAX_IN_FLIGHT_STREAMS}")
+                    format!(
+                        "maxQueueDepth must be an integer between 1 and {MAX_IN_FLIGHT_STREAMS}"
+                    )
                 })?,
         };
         let (advertise_wanted, advertise_addrs) = advertise_args(&a)?;
 
-        let mut auth_verifiers: HashMap<String, (Option<String>, Option<Value>)> = HashMap::new();
+        let mut auth_verifiers: HashMap<String, VerifierEntry> = HashMap::new();
         match a.get_mut("authVerifiers").map(Value::take) {
             None | Some(Value::Null) => {}
             Some(Value::Object(map)) => {
                 for (atype, mut v) in map {
                     if !v.is_object() {
                         return Err(format!(
-                            "authVerifiers['{atype}'] must be an object of {{module?, config?}}"
+                            "authVerifiers['{atype}'] must be an object of {{module?, config?, notifyOutcome?}}"
                         ));
                     }
                     let config = v.get_mut("config").map(Value::take);
+                    let notify_outcome = match v.get_mut("notifyOutcome").map(Value::take) {
+                        None | Some(Value::Null) => false,
+                        Some(Value::Bool(b)) => b,
+                        Some(_) => {
+                            return Err(format!(
+                                "authVerifiers['{atype}']: notifyOutcome must be a boolean"
+                            ))
+                        }
+                    };
                     let module = match v.get_mut("module").map(Value::take) {
                         None | Some(Value::Null) => {
+                            if notify_outcome {
+                                return Err(format!(
+                                    "authVerifiers['{atype}']: notifyOutcome requires an external module"
+                                ));
+                            }
                             let (scheme, authoriser) = AuthType::parse(&atype)
                                 .and_then(|t| self.vectors.resolve(&t))
                                 .map_err(|e| {
@@ -281,17 +374,27 @@ impl<S: Service> Engine<S> {
                             ))
                         }
                     };
-                    auth_verifiers.insert(atype, (module, config));
+                    auth_verifiers.insert(
+                        atype,
+                        VerifierEntry {
+                            module,
+                            config,
+                            notify_outcome,
+                        },
+                    );
                 }
             }
             Some(_) => {
-                return Err("authVerifiers must be an object of {type: {module?, config?}}".into())
+                return Err(
+                    "authVerifiers must be an object of {type: {module?, config?, notifyOutcome?}}"
+                        .into(),
+                )
             }
         }
 
         let data = match advertise_wanted {
             Some(false) => None,
-            _ => Some(service_data(&served_pairs(&scopes, &auth_verifiers))?),
+            _ => Some(service_data(&served_pairs_for(&scopes, &auth_verifiers))?),
         };
 
         let nullifiers_path = a
@@ -303,6 +406,7 @@ impl<S: Service> Engine<S> {
             .map_err(|e| format!("nullifier store: {e}"))?;
         *lock(&self.served) = Some(Arc::new(Served {
             service: cfg,
+            scopes,
             confirm_budget_s,
             max_exec_queue,
             auth_verifiers,
@@ -318,32 +422,99 @@ impl<S: Service> Engine<S> {
             data,
             addrs: advertise_addrs,
         });
-        if let Some(advertiser) = go_live(
+        let spawn_worker = go_live(
             state,
             &self.ads,
             S::CODEC,
             wanted,
             advertise_wanted,
             &mut reply,
-        )? {
+        );
+        if state.mounted {
+            self.mounted.store(true, Ordering::SeqCst);
+        }
+        if spawn_worker? {
             let engine = Arc::clone(self);
-            std::thread::spawn(move || engine.worker_loop(advertiser));
+            std::thread::spawn(move || engine.worker_loop());
         }
         Ok(reply)
     }
 
-    fn worker_loop(self: Arc<Self>, advertiser: Advertiser) {
+    pub fn status(&self) -> Value {
+        let served = lock(&self.served).as_ref().map(Arc::clone);
+        let ad = self.ads.status();
+        let (serving, scopes, auth_types, max_queue_depth, confirm_budget_s) = match &served {
+            Some(s) => {
+                let mut types: Vec<&str> = s.auth_verifiers.keys().map(String::as_str).collect();
+                types.sort_unstable();
+                (
+                    true,
+                    s.scopes.clone(),
+                    types,
+                    s.max_exec_queue,
+                    s.confirm_budget_s,
+                )
+            }
+            None => (false, Vec::new(), Vec::new(), 0, 0),
+        };
+        let mut out = json!({
+            "serving": serving,
+            "mounted": self.mounted.load(Ordering::SeqCst),
+            "scopes": scopes,
+            "authTypes": auth_types,
+            "advertised": ad.advertised,
+            "advertisedToPeers": ad.advertised_to_peers,
+            "advertisePending": ad.advertise_pending,
+            "inFlight": self.exec_queued.load(Ordering::SeqCst),
+            "maxQueueDepth": max_queue_depth,
+            "confirmBudgetSec": confirm_budget_s,
+            "counts": {
+                "granted": self.stats.granted.load(Ordering::Relaxed),
+                "refused": self.stats.refused.load(Ordering::Relaxed),
+                "notSubmitted": self.stats.not_submitted.load(Ordering::Relaxed),
+                "unconfirmed": self.stats.unconfirmed.load(Ordering::Relaxed),
+            },
+        });
+        if let Some(err) = ad.last_advertise_error {
+            out["advertiseError"] = json!(err);
+        }
+        if let Some(at) = ad.last_advertised_at {
+            out["lastAdvertisedAt"] = json!(at);
+        }
+        if let Some(service_id) = ad.service_id {
+            out["serviceId"] = json!(service_id);
+        }
+        if let Some(service_data) = ad.service_data {
+            out["serviceData"] = json!(service_data);
+        }
+        out
+    }
+
+    pub fn stop(&self) -> Result<Value, String> {
+        let was_serving = lock(&self.served).take().is_some();
+        match self.ads.stop(S::CODEC) {
+            Ok(()) => Ok(json!({
+                "stopped": true,
+                "wasServing": was_serving,
+                "advertised": false,
+            })),
+            Err(e) => {
+                let advertised = lock(&self.ads.placed).is_some();
+                Ok(json!({
+                    "stopped": true,
+                    "wasServing": was_serving,
+                    "advertised": advertised,
+                    "advertiseError": e,
+                }))
+            }
+        }
+    }
+
+    fn worker_loop(self: Arc<Self>) {
         let engine = Arc::clone(&self);
         let handler: crate::live::Handler =
             Arc::new(move |req, peer_id| engine.handle_request(req, peer_id));
-        worker_loop(
-            S::NAME,
-            S::CODEC,
-            S::MAX_REQUEST_BYTES,
-            &self.ads,
-            advertiser,
-            &handler,
-        );
+        worker_loop(S::NAME, S::CODEC, S::MAX_REQUEST_BYTES, &self.ads, &handler);
     }
 
     fn release(&self, keys: &[String]) -> String {
@@ -369,17 +540,27 @@ impl<S: Service> Engine<S> {
             ),
         };
         let (status, message, result, code) = match outcome {
-            Outcome::Granted(grant) => (
-                Status::Granted,
-                None,
-                Some(self.service.encode_grant(&grant)),
-                None,
-            ),
+            Outcome::Granted(grant) => {
+                self.stats.granted.fetch_add(1, Ordering::Relaxed);
+                (
+                    Status::Granted,
+                    None,
+                    Some(self.service.encode_grant(&grant)),
+                    None,
+                )
+            }
             Outcome::Refused(code, message) => {
+                self.stats.refused.fetch_add(1, Ordering::Relaxed);
                 (Status::Refused, Some(message), None, Some(code.code()))
             }
-            Outcome::NotSubmitted(message) => (Status::NotSubmitted, Some(message), None, None),
-            Outcome::Unconfirmed(message) => (Status::Unconfirmed, Some(message), None, None),
+            Outcome::NotSubmitted(message) => {
+                self.stats.not_submitted.fetch_add(1, Ordering::Relaxed);
+                (Status::NotSubmitted, Some(message), None, None)
+            }
+            Outcome::Unconfirmed(message) => {
+                self.stats.unconfirmed.fetch_add(1, Ordering::Relaxed);
+                (Status::Unconfirmed, Some(message), None, None)
+            }
         };
         SponsorResponse {
             request_id,
@@ -420,22 +601,22 @@ impl<S: Service> Engine<S> {
         let auth_type = String::from_utf8_lossy(&req.authentication_type);
         let mut reserved: Vec<String> = Vec::new();
         let mut _queue_slot: Option<InFlightGuard<'_>> = None;
+        let mut outcome_hook: Option<OutcomeHook<'_>> = None;
 
         if !served.auth_verifiers.is_empty() {
-            let Some((module, verifier_config)) = served.auth_verifiers.get(auth_type.as_ref())
-            else {
+            let Some(entry) = served.auth_verifiers.get(auth_type.as_ref()) else {
                 return Refused(
                     Refusal::AuthTypeNotServed,
                     format!("unsupported authentication_type: '{auth_type}'"),
                 );
             };
-            let verifier = || match module {
+            let verifier = || match &entry.module {
                 Some(module) => format!("auth verifier {module}"),
                 None => format!("auth vector {auth_type}"),
             };
             let payload_hex = hex::encode(&req.authentication_payload);
             let action_hex = hex::encode(req.action_digest());
-            let verdict = match module {
+            let verdict = match &entry.module {
                 Some(module) => ask_verifier(
                     module,
                     &VerifyRequestRef {
@@ -443,7 +624,7 @@ impl<S: Service> Engine<S> {
                         payload_hex: &payload_hex,
                         domain: S::DOMAIN,
                         action_hex: &action_hex,
-                        config: verifier_config.as_ref(),
+                        config: entry.config.as_ref(),
                         peer_id,
                     },
                 ),
@@ -453,8 +634,8 @@ impl<S: Service> Engine<S> {
                         auth_type: auth_type.to_string(),
                         payload_hex,
                         domain: S::DOMAIN.to_owned(),
-                        action_hex,
-                        config: verifier_config.clone(),
+                        action_hex: action_hex.clone(),
+                        config: entry.config.clone(),
                         peer_id: peer_id.map(str::to_owned),
                     },
                 ),
@@ -469,27 +650,58 @@ impl<S: Service> Engine<S> {
                     .unwrap_or_else(|| "verifier rejected the request".to_owned());
                 return Refused(Refusal::AuthRejected, reason);
             }
-            if let Some(nul) = verdict.nullifier {
-                let nul = nul.trim().to_lowercase();
-                if nul.is_empty()
-                    || nul.chars().any(|c| {
-                        c.is_whitespace() || c.is_control() || c == USE_MARK || c == TIE_MARK
-                    })
-                {
-                    return Refused(
-                        Refusal::Verifier,
-                        format!("{}: malformed nullifier", verifier()),
-                    );
+            if verdict.max_uses == Some(0) {
+                return Refused(
+                    Refusal::Verifier,
+                    format!("{}: max_uses must be >= 1", verifier()),
+                );
+            }
+            let validated_nul = match verdict.nullifier {
+                Some(nul) => {
+                    let nul = nul.trim().to_lowercase();
+                    if nul.is_empty()
+                        || nul.chars().any(|c| {
+                            c.is_whitespace() || c.is_control() || c == USE_MARK || c == TIE_MARK
+                        })
+                    {
+                        return Refused(
+                            Refusal::Verifier,
+                            format!("{}: malformed nullifier", verifier()),
+                        );
+                    }
+                    Some(nul)
                 }
+                None => None,
+            };
+            if entry.notify_outcome {
+                if let Some(module) = entry.module.as_deref() {
+                    outcome_hook = Some(OutcomeHook {
+                        module,
+                        auth_type: auth_type.as_ref(),
+                        scope: self.service.scope(&job),
+                        action_hex,
+                        nullifier: validated_nul.clone(),
+                        identity: verdict.identity,
+                        scheme: verdict.scheme,
+                    });
+                }
+            }
+            if let Some(nul) = validated_nul {
                 let base =
                     auth_vector::namespaced_nullifier(self.service.scope(&job), &auth_type, &nul);
                 let spend = self.service.spend(cfg, &body, &job);
+                let effective_uses = verdict.max_uses.unwrap_or_else(|| spend.uses.max(1));
+                let effective_tie = if verdict.max_uses.is_some_and(|u| u > 1) {
+                    None
+                } else {
+                    spend.tie
+                };
                 let tie_prefix = format!("{base}{TIE_MARK}");
                 let (used, free, tied) = {
                     let store = lock(&self.nullifiers);
                     let mut used = 0u32;
                     let mut free = None;
-                    for k in 0..spend.uses.max(1) {
+                    for k in 0..effective_uses {
                         let key = use_key(&base, k);
                         if store.is_spent(&key) {
                             used += 1;
@@ -499,7 +711,7 @@ impl<S: Service> Engine<S> {
                     }
                     (used, free, store.suffix_of(&tie_prefix).map(str::to_owned))
                 };
-                if let (Some(want), Some(tied)) = (&spend.tie, &tied) {
+                if let (Some(want), Some(tied)) = (&effective_tie, &tied) {
                     if tied != want {
                         return Refused(
                             Refusal::CredentialUsed,
@@ -519,13 +731,24 @@ impl<S: Service> Engine<S> {
                     );
                 };
                 let Some(slot) = try_claim_slot(&self.exec_queued, served.max_exec_queue) else {
-                    return Outcome::NotSubmitted(format!(
+                    let msg = format!(
                         "allocator busy: execution queue full ({} in flight); try again later",
                         served.max_exec_queue
-                    ));
+                    );
+                    if let Some(hook) = &outcome_hook {
+                        notify_outcome(
+                            S::NAME,
+                            S::DOMAIN,
+                            hook,
+                            AllocationOutcome::Released,
+                            None,
+                            Some(&msg),
+                        );
+                    }
+                    return Outcome::NotSubmitted(msg);
                 };
                 _queue_slot = Some(slot);
-                let tie_key = match (spend.tie, tied) {
+                let tie_key = match (effective_tie, tied) {
                     (Some(want), None) => Some(format!("{tie_prefix}{want}")),
                     _ => None,
                 };
@@ -557,6 +780,20 @@ impl<S: Service> Engine<S> {
                     failure
                 };
                 if let Some(refusal) = reserve_err {
+                    if let Some(hook) = &outcome_hook {
+                        let reason = match &refusal {
+                            Refused(_, why) => Some(why.as_str()),
+                            _ => None,
+                        };
+                        notify_outcome(
+                            S::NAME,
+                            S::DOMAIN,
+                            hook,
+                            AllocationOutcome::Released,
+                            None,
+                            reason,
+                        );
+                    }
                     return refusal;
                 }
             }
@@ -564,10 +801,21 @@ impl<S: Service> Engine<S> {
 
         if _queue_slot.is_none() {
             let Some(slot) = try_claim_slot(&self.exec_queued, served.max_exec_queue) else {
-                return Outcome::NotSubmitted(format!(
+                let msg = format!(
                     "allocator busy: execution queue full ({} in flight); try again later",
                     served.max_exec_queue
-                ));
+                );
+                if let Some(hook) = &outcome_hook {
+                    notify_outcome(
+                        S::NAME,
+                        S::DOMAIN,
+                        hook,
+                        AllocationOutcome::Released,
+                        None,
+                        Some(&msg),
+                    );
+                }
+                return Outcome::NotSubmitted(msg);
             };
             _queue_slot = Some(slot);
         }
@@ -578,12 +826,48 @@ impl<S: Service> Engine<S> {
                 .execute(cfg, &body, &job, served.confirm_budget_s)
         };
         match exec_result {
-            Ok(grant) => Outcome::Granted(grant),
+            Ok(grant) => {
+                if let Some(hook) = &outcome_hook {
+                    let meta = self.service.grant_metadata(&grant);
+                    notify_outcome(
+                        S::NAME,
+                        S::DOMAIN,
+                        hook,
+                        AllocationOutcome::Granted,
+                        meta.as_ref(),
+                        None,
+                    );
+                }
+                Outcome::Granted(grant)
+            }
             Err(ExecError::NotSubmitted(why)) => {
                 let store_note = self.release(&reserved);
-                Outcome::NotSubmitted(format!("{why}{store_note}"))
+                let msg = format!("{why}{store_note}");
+                if let Some(hook) = &outcome_hook {
+                    notify_outcome(
+                        S::NAME,
+                        S::DOMAIN,
+                        hook,
+                        AllocationOutcome::Released,
+                        None,
+                        Some(&msg),
+                    );
+                }
+                Outcome::NotSubmitted(msg)
             }
-            Err(ExecError::Unconfirmed(why)) => Outcome::Unconfirmed(why),
+            Err(ExecError::Unconfirmed(why)) => {
+                if let Some(hook) = &outcome_hook {
+                    notify_outcome(
+                        S::NAME,
+                        S::DOMAIN,
+                        hook,
+                        AllocationOutcome::Unconfirmed,
+                        None,
+                        Some(&why),
+                    );
+                }
+                Outcome::Unconfirmed(why)
+            }
         }
     }
 }
@@ -681,6 +965,10 @@ mod tests {
 
         fn encode_grant(&self, grant: &Value) -> Vec<u8> {
             grant.to_string().into_bytes()
+        }
+
+        fn grant_metadata(&self, grant: &Value) -> Option<Value> {
+            Some(grant.clone())
         }
     }
 
@@ -881,7 +1169,7 @@ mod tests {
 
         let mut state = ServeState {
             mounted: true,
-            advertiser: None,
+            started: true,
         };
         lp::fake::install(Box::new(|_, m, _| Err(format!("unscripted {m}"))));
         let t = Instant::now();
@@ -1243,7 +1531,10 @@ mod tests {
         let e = vector_engine(&store);
 
         // First spend "aa" so "done-before" can hit settled() while another execute() is blocked.
-        assert_eq!(grant(&ask(&e, "r0", "t", "first")), json!({ "landed": true }));
+        assert_eq!(
+            grant(&ask(&e, "r0", "t", "first")),
+            json!({ "landed": true })
+        );
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -1346,7 +1637,10 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(1));
 
         let _ = release_tx.send(());
-        assert_eq!(grant(&blocker.join().unwrap()), json!({ "landed": "first" }));
+        assert_eq!(
+            grant(&blocker.join().unwrap()),
+            json!({ "landed": "first" })
+        );
 
         // Once the queue drains, "n2" succeeds cleanly because its nullifier was never spent.
         assert_eq!(
@@ -1355,5 +1649,355 @@ mod tests {
         );
         lp::fake::clear();
         let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn notify_outcome_validates_config_and_delivers_lifecycle_hooks() {
+        let e = peer_engine();
+        let bad_type = serve(
+            &e,
+            &json!({
+                "scope": SCOPE,
+                "advertise": false,
+                "authVerifiers": { "t": { "module": "ver", "notifyOutcome": "yes" } },
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            bad_type.contains("notifyOutcome must be a boolean"),
+            "{bad_type}"
+        );
+
+        let no_mod = serve(
+            &e,
+            &json!({
+                "scope": SCOPE,
+                "advertise": false,
+                "authVerifiers": { "peer-any": { "notifyOutcome": true } },
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            no_mod.contains("notifyOutcome requires an external module"),
+            "{no_mod}"
+        );
+
+        let store = tmp("outcome-hooks");
+        let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev = Arc::clone(&events);
+        lp::fake::install(Box::new(move |target, m, a| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({
+                "ok": true,
+                "nullifier": "n1",
+                "identity": "id-1",
+                "scheme": "invite",
+            })),
+            auth_vector::OUTCOME_METHOD => {
+                let note: Value = serde_json::from_str(a[0].as_str().unwrap()).unwrap();
+                ev.lock().unwrap().push((target.to_owned(), note));
+                Err("hook receiver down".into())
+            }
+            "submit" if a[0] == "fail-not-sub" => Ok(json!({ "error": "nope" })),
+            "submit" if a[0] == "fail-unconf" => Err("tx lost".into()),
+            "submit" => Ok(json!({ "landed": a[0] })),
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+
+        let e = engine();
+        let _ = serve(
+            &e,
+            &json!({
+                "scope": SCOPE,
+                "advertise": false,
+                "consumedNullifiersPath": store,
+                "authVerifiers": {
+                    "t": { "module": "hook_mod", "notifyOutcome": true }
+                },
+            }),
+        );
+
+        // NotSubmitted -> Released hook; hook IPC failure must NOT affect client response.
+        let r1 = ask(&e, "r1", "t", "fail-not-sub");
+        assert_eq!(r1.status, Status::NotSubmitted);
+
+        // Granted -> Granted hook with grant metadata.
+        let r2 = ask(&e, "r2", "t", "ok-item");
+        assert_eq!(grant(&r2), json!({ "landed": "ok-item" }));
+
+        // Cached settled() -> NO outcome hook fired.
+        let r3 = ask(&e, "r3", "t", "done-before");
+        assert_eq!(grant(&r3), json!("settled"));
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert_eq!(recorded[0].0, "hook_mod");
+        assert_eq!(recorded[0].1["outcome"], "released");
+        assert_eq!(recorded[0].1["nullifier"], "n1");
+        assert_eq!(recorded[0].1["identity"], "id-1");
+        assert_eq!(recorded[0].1["scheme"], "invite");
+        assert_eq!(recorded[0].1["scope"], SCOPE);
+        assert_eq!(recorded[0].1["domain"], Toy::DOMAIN);
+        assert_eq!(recorded[0].1["reason"], "nope");
+        assert!(recorded[0].1.get("grant").is_none());
+
+        assert_eq!(recorded[1].0, "hook_mod");
+        assert_eq!(recorded[1].1["outcome"], "granted");
+        assert_eq!(recorded[1].1["grant"], json!({ "landed": "ok-item" }));
+        assert!(recorded[1].1.get("reason").is_none());
+
+        // Unconfirmed -> Unconfirmed hook (fresh nullifier).
+        events.lock().unwrap().clear();
+        let ev2 = Arc::clone(&events);
+        lp::fake::install(Box::new(move |target, m, a| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "n2" })),
+            auth_vector::OUTCOME_METHOD => {
+                let note: Value = serde_json::from_str(a[0].as_str().unwrap()).unwrap();
+                ev2.lock().unwrap().push((target.to_owned(), note));
+                Ok(json!({ "ok": true }))
+            }
+            "submit" => Err("tx lost".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let r4 = ask(&e, "r4", "t", "fail-unconf");
+        assert_eq!(r4.status, Status::Unconfirmed);
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].1["outcome"], "unconfirmed");
+        assert!(recorded[0].1["reason"]
+            .as_str()
+            .unwrap()
+            .contains("tx lost"));
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn queue_full_after_verify_notifies_released() {
+        let store = tmp("hook-queue-full");
+        lp::fake::install(Box::new(|_, m, _| match m {
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let e = engine();
+        let _ = serve(
+            &e,
+            &json!({
+                "scope": SCOPE,
+                "advertise": false,
+                "maxQueueDepth": 1,
+                "consumedNullifiersPath": store,
+                "authVerifiers": {
+                    "t": { "module": "hook_mod", "notifyOutcome": true }
+                },
+            }),
+        );
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let blocker_engine = Arc::clone(&e);
+        let blocker = std::thread::spawn(move || {
+            lp::fake::install(Box::new(move |_, m, _| match m {
+                auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "q1" })),
+                auth_vector::OUTCOME_METHOD => Ok(json!({ "ok": true })),
+                "submit" => {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(json!({ "landed": "first" }))
+                }
+                m => Err(format!("unscripted {m}")),
+            }));
+            let resp = ask(&blocker_engine, "r1", "t", "slow");
+            lp::fake::clear();
+            resp
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let hook_notes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let hn = Arc::clone(&hook_notes);
+        lp::fake::install(Box::new(move |_, m, a| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "q2" })),
+            auth_vector::OUTCOME_METHOD => {
+                hn.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(a[0].as_str().unwrap()).unwrap());
+                Ok(json!({ "ok": true }))
+            }
+            m => Err(format!("unscripted {m}")),
+        }));
+        let busy = ask(&e, "r2", "t", "burst");
+        assert_eq!(busy.status, Status::NotSubmitted);
+        let notes = hook_notes.lock().unwrap().clone();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["outcome"], "released");
+        assert_eq!(notes[0]["nullifier"], "q2");
+        assert!(notes[0]["reason"].as_str().unwrap().contains("queue full"));
+
+        let _ = release_tx.send(());
+        assert_eq!(
+            grant(&blocker.join().unwrap()),
+            json!({ "landed": "first" })
+        );
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn verdict_max_uses_supports_multi_claimant_vouchers_and_rejects_zero() {
+        let store = tmp("max-uses");
+        lp::fake::install(Box::new(|_, m, _| match m {
+            auth_vector::VERIFY_METHOD => {
+                Ok(json!({ "ok": true, "nullifier": "v0", "max_uses": 0 }))
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let e = vector_engine(&store);
+        let resp = ask(&e, "r0", "t", "x");
+        let (code, why) = refusal(&resp);
+        assert_eq!(code, "verifier");
+        assert!(why.contains("max_uses must be >= 1"), "{why}");
+
+        // Multi-use voucher (max_uses: 3) allows 3 distinct accounts without single-account tie,
+        // and settled() deduplicates retries without burning another slot.
+        lp::fake::install(Box::new(|_, m, a| match m {
+            auth_vector::VERIFY_METHOD => {
+                Ok(json!({ "ok": true, "nullifier": "v3", "max_uses": 3 }))
+            }
+            "submit" => Ok(json!({ "landed": a[0] })),
+            m => Err(format!("unscripted {m}")),
+        }));
+        assert_eq!(
+            grant(&ask(&e, "r1", "t", "acct:alice/1"))["landed"],
+            "acct:alice/1"
+        );
+        assert_eq!(grant(&ask(&e, "r2", "t", "done-before")), json!("settled"));
+        assert_eq!(
+            grant(&ask(&e, "r3", "t", "acct:bob/1"))["landed"],
+            "acct:bob/1"
+        );
+        assert_eq!(
+            grant(&ask(&e, "r4", "t", "acct:carol/1"))["landed"],
+            "acct:carol/1"
+        );
+        assert_eq!(
+            refusal(&ask(&e, "r5", "t", "acct:dave/1")).0,
+            "credential_used"
+        );
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn status_and_stop_reflect_live_state_and_support_clean_resume() {
+        let e = engine();
+        let initial = e.status();
+        assert_eq!(initial["serving"], false);
+        assert_eq!(initial["mounted"], false);
+        assert_eq!(initial["scopes"], json!([]));
+        assert_eq!(initial["authTypes"], json!([]));
+        assert_eq!(initial["advertised"], false);
+        assert_eq!(initial["advertisePending"], false);
+        assert_eq!(initial["maxQueueDepth"], 0);
+        assert_eq!(initial["confirmBudgetSec"], 0);
+        assert!(initial.get("advertiseError").is_none());
+        assert!(initial.get("lastAdvertisedAt").is_none());
+
+        scripted_libp2p(|| 2);
+        let mut state = ServeState {
+            mounted: true,
+            started: false,
+        };
+        let args = json!({
+            "scope": SCOPE,
+            "confirmBudgetSec": 42,
+            "maxQueueDepth": 3,
+            "authVerifiers": { "b": { "module": "m1" }, "a": { "module": "m2" } },
+        });
+        *lock(&e.ads.wanted) = Some(spec("d1"));
+        let mut reply = json!({});
+        lock(&e.ads.advertiser)
+            .first(&e.ads, Toy::CODEC, &mut reply, None)
+            .unwrap();
+        state.started = true;
+        e.mounted.store(true, Ordering::SeqCst);
+        let _ = e.serve(&mut state, &args.to_string()).unwrap();
+
+        let st = e.status();
+        assert_eq!(st["serving"], true);
+        assert_eq!(st["mounted"], true);
+        assert_eq!(st["scopes"], json!([SCOPE]));
+        assert_eq!(st["authTypes"], json!(["a", "b"]));
+        assert_eq!(st["advertised"], true);
+        assert_eq!(st["advertisedToPeers"], 2);
+        assert_eq!(st["advertisePending"], true);
+        assert_eq!(st["maxQueueDepth"], 3);
+        assert_eq!(st["confirmBudgetSec"], 42);
+        assert_eq!(st["lastAdvertisedAt"], json!(lp::fake::START_S));
+
+        lp::fake::install(Box::new(|_, m, _| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true })),
+            "submit" => Ok(json!({ "ok": true })),
+            "discoStopAdvertising" => Ok(json!(true)),
+            m => Err(format!("unscripted {m}")),
+        }));
+        assert_eq!(grant(&ask(&e, "r1", "a", "x")), json!({ "ok": true }));
+        assert_eq!(
+            refusal(&ask(&e, "r2", "unknown", "x")).0,
+            "auth_type_not_served"
+        );
+        let st = e.status();
+        assert_eq!(st["counts"]["granted"], 1);
+        assert_eq!(st["counts"]["refused"], 1);
+        assert_eq!(st["counts"]["notSubmitted"], 0);
+        assert_eq!(st["counts"]["unconfirmed"], 0);
+
+        let stop_reply = e.stop().unwrap();
+        assert_eq!(
+            stop_reply,
+            json!({ "stopped": true, "wasServing": true, "advertised": false })
+        );
+        assert!(lp::fake::methods().contains(&"discoStopAdvertising".to_string()));
+        assert_eq!(refusal(&ask(&e, "r3", "a", "x")).0, "unconfigured");
+        let after_stop = e.status();
+        assert_eq!(after_stop["serving"], false);
+        assert_eq!(after_stop["mounted"], true);
+        assert_eq!(after_stop["advertised"], false);
+        assert_eq!(after_stop["advertisePending"], false);
+        assert_eq!(after_stop["counts"]["refused"], 2);
+
+        lp::fake::install(Box::new(|_, m, _| Err(format!("unscripted {m}"))));
+        let resume = e.serve(&mut state, &args.to_string()).unwrap();
+        assert_eq!(resume["mounted"], true);
+        assert_eq!(resume["advertisePending"], true);
+        assert!(
+            lp::fake::calls().is_empty(),
+            "must not re-call mountProtocol"
+        );
+        assert_eq!(e.status()["serving"], true);
+
+        lp::fake::install(Box::new(|_, m, _| match m {
+            "connectedPeers" => Ok(json!(["P0"])),
+            "discoStartAdvertising" => Ok(json!(true)),
+            "discoStopAdvertising" => Err("libp2p unavailable".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        lock(&e.ads.advertiser).tick(&e.ads, Toy::CODEC).unwrap();
+        assert_eq!(e.status()["advertised"], true);
+        let stop_err = e.stop().unwrap();
+        assert_eq!(stop_err["stopped"], true);
+        assert_eq!(stop_err["wasServing"], true);
+        assert_eq!(stop_err["advertised"], true);
+        assert!(stop_err["advertiseError"]
+            .as_str()
+            .unwrap()
+            .contains("libp2p unavailable"));
+        assert_eq!(e.status()["serving"], false);
+        assert_eq!(refusal(&ask(&e, "r4", "a", "x")).0, "unconfigured");
+
+        lp::fake::clear();
     }
 }

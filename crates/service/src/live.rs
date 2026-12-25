@@ -8,7 +8,7 @@ use std::time::Duration;
 use paymaster_lp::{self as lp, b64, b64_decode};
 use serde_json::{json, Value};
 
-use crate::advert::{AdBoard, AdSpec, Advertiser};
+use crate::advert::{AdBoard, AdSpec};
 use crate::lock;
 
 const ACCEPT_TIMEOUT_MS: i32 = 2_000;
@@ -27,18 +27,10 @@ impl Drop for InFlightGuard {
     }
 }
 
+#[derive(Default)]
 pub struct ServeState {
     pub(crate) mounted: bool,
-    pub(crate) advertiser: Option<Advertiser>,
-}
-
-impl Default for ServeState {
-    fn default() -> Self {
-        ServeState {
-            mounted: false,
-            advertiser: Some(Advertiser::default()),
-        }
-    }
+    pub(crate) started: bool,
 }
 
 fn blob(v: &Value) -> Value {
@@ -68,8 +60,8 @@ pub(crate) fn advertise_args(a: &Value) -> Result<(Option<bool>, Option<Vec<Stri
 }
 
 /// Mounts `codec` and publishes `wanted` on the first serve; on a later one, while the worker
-/// owns the advertiser, only records `wanted` for it. Returns the advertiser the caller's new
-/// worker takes, on the first serve only.
+/// is running, only records `wanted` for it. Returns `true` when the caller should spawn the
+/// worker loop (on the first serve only).
 ///
 /// The codec is mounted before any advertisement is placed: a refused mount places none. The
 /// codec is mounted once (`state.mounted`; libp2p_module has no unmount), so when the
@@ -82,24 +74,25 @@ pub(crate) fn go_live(
     wanted: Option<AdSpec>,
     advertise_wanted: Option<bool>,
     reply: &mut Value,
-) -> Result<Option<Advertiser>, String> {
-    let Some(advertiser) = state.advertiser.as_mut() else {
+) -> Result<bool, String> {
+    if state.started {
         if *lock(&ads.placed) == wanted {
             reply["advertised"] = json!(wanted.is_some());
         } else {
             reply["advertisePending"] = json!(true);
         }
         *lock(&ads.wanted) = wanted;
-        return Ok(None);
-    };
+        return Ok(false);
+    }
     if !state.mounted {
         lp::call_libp2p("mountProtocol", &json!([codec]), MOUNT_TIMEOUT_MS)
             .map_err(|e| format!("mountProtocol: {e}"))?;
         state.mounted = true;
     }
     *lock(&ads.wanted) = wanted;
-    advertiser.first(ads, codec, reply, advertise_wanted)?;
-    Ok(state.advertiser.take())
+    lock(&ads.advertiser).first(ads, codec, reply, advertise_wanted)?;
+    state.started = true;
+    Ok(true)
 }
 
 /// The response frame to a request frame from a peer.
@@ -113,12 +106,11 @@ pub(crate) fn worker_loop(
     codec: &str,
     max_request_bytes: u64,
     ads: &AdBoard,
-    mut advertiser: Advertiser,
     handle: &Handler,
 ) {
     let in_flight = Arc::new(AtomicUsize::new(0));
     loop {
-        if let Err(e) = advertiser.tick(ads, codec) {
+        if let Err(e) = lock(&ads.advertiser).tick(ads, codec) {
             eprintln!("{name} serve: advertisement: {e}");
         }
         if in_flight.load(Ordering::SeqCst) >= MAX_IN_FLIGHT_STREAMS {
@@ -152,9 +144,12 @@ pub(crate) fn worker_loop(
             .name(format!("{name}-stream-{stream_id}"))
             .spawn(move || {
                 let _guard = InFlightGuard(counter);
-                if let Err(e) =
-                    handle_stream(stream_id, peer_owned.as_deref(), max_request_bytes, &*handle_fn)
-                {
+                if let Err(e) = handle_stream(
+                    stream_id,
+                    peer_owned.as_deref(),
+                    max_request_bytes,
+                    &*handle_fn,
+                ) {
                     eprintln!("{name} serve: stream {stream_id}: {e}");
                 }
             })
@@ -221,7 +216,7 @@ mod tests {
         state: &mut ServeState,
         ads: &AdBoard,
         advertise_wanted: Option<bool>,
-    ) -> (Result<Option<Advertiser>, String>, Value) {
+    ) -> (Result<bool, String>, Value) {
         let mut reply = json!({});
         let live = go_live(
             state,
@@ -239,7 +234,7 @@ mod tests {
         let (mut state, ads) = (ServeState::default(), AdBoard::default());
         libp2p_refusing(&[], || 1);
         let (live, reply) = first_serve(&mut state, &ads, None);
-        assert!(live.unwrap().is_some());
+        assert!(live.unwrap());
         assert_eq!(
             lp::fake::methods(),
             ["mountProtocol", "connectedPeers", "discoStartAdvertising"]
@@ -256,7 +251,7 @@ mod tests {
         );
         assert_eq!(reply, json!({ "advertised": true, "advertisedToPeers": 1 }));
         assert!(state.mounted);
-        assert!(state.advertiser.is_none());
+        assert!(state.started);
         assert_eq!(*lock(&ads.placed), Some(spec("abc")));
         lp::fake::clear();
     }
@@ -275,7 +270,7 @@ mod tests {
         }
         assert_eq!(lp::fake::methods(), ["mountProtocol", "mountProtocol"]);
         assert!(!state.mounted);
-        assert!(state.advertiser.is_some());
+        assert!(!state.started);
         assert_eq!(*lock(&ads.placed), None);
         lp::fake::clear();
     }
@@ -285,7 +280,7 @@ mod tests {
         let (mut state, ads) = (ServeState::default(), AdBoard::default());
         libp2p_refusing(&["discoStartAdvertising"], || 1);
         let (live, reply) = first_serve(&mut state, &ads, None);
-        assert!(live.unwrap().is_some(), "the worker places it later");
+        assert!(live.unwrap(), "the worker places it later");
         assert_eq!(
             reply["advertiseError"],
             json!("discoStartAdvertising: refused in test")
@@ -303,18 +298,18 @@ mod tests {
             ["mountProtocol", "connectedPeers", "discoStartAdvertising"]
         );
         assert!(state.mounted);
-        assert!(state.advertiser.is_some());
+        assert!(!state.started);
         assert_eq!(*lock(&ads.placed), None);
 
         libp2p_refusing(&[], || 1);
         let (live, reply) = first_serve(&mut state, &ads, Some(true));
-        assert!(live.unwrap().is_some());
+        assert!(live.unwrap());
         assert_eq!(
             lp::fake::methods(),
             ["connectedPeers", "discoStartAdvertising"]
         );
         assert_eq!(reply["advertised"], json!(true));
-        assert!(state.advertiser.is_none());
+        assert!(state.started);
         lp::fake::clear();
     }
 }

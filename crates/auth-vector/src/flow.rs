@@ -56,7 +56,9 @@ pub fn verify_flow(r: &VerifyRegistry, req: &VerifyRequest) -> Result<Verdict, S
         reject_on!(auth.authorise(cfg.as_ref(), proven.as_ref(), ev.as_ref())?);
     }
     let nullifier = auth.nullifier(proven.as_ref(), ev.as_ref());
-    Ok(Verdict::accept(identity, scheme.name(), Some(nullifier)))
+    let mut verdict = Verdict::accept(identity, scheme.name(), Some(nullifier));
+    verdict.max_uses = auth.max_uses(cfg.as_ref(), proven.as_ref(), ev.as_ref());
+    Ok(verdict)
 }
 
 pub fn produce_flow(r: &ProduceRegistry, req: &ProduceRequest) -> Result<ProduceReply, String> {
@@ -525,5 +527,72 @@ mod tests {
             out["error"].as_str().unwrap().starts_with("audience"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn authoriser_max_uses_propagates_to_verdict_and_defaults_to_none() {
+        struct MultiUse;
+        impl Authoriser for MultiUse {
+            fn name(&self) -> &'static str {
+                "multi"
+            }
+            fn accepts(&self, _scheme: &str) -> bool {
+                true
+            }
+            fn config(&self, _scheme: &dyn Scheme, _raw: Option<&Value>) -> Result<Cfg, String> {
+                Ok(Box::new(()))
+            }
+            fn audience<'a>(&self, _cfg: &'a dyn Any) -> &'a str {
+                ""
+            }
+            fn decode_evidence<'a>(&self, rest: &'a [u8]) -> Outcome<(Evidence, &'a [u8])> {
+                Outcome::Ok((Box::new(()), rest))
+            }
+            fn extra(&self, _ev: &dyn Any) -> Vec<u8> {
+                Vec::new()
+            }
+            fn authorise(&self, _cfg: &dyn Any, _id: &dyn Identity, _ev: &dyn Any) -> Check<()> {
+                Ok(Outcome::Ok(()))
+            }
+            fn max_uses(&self, _cfg: &dyn Any, _id: &dyn Identity, _ev: &dyn Any) -> Option<u32> {
+                Some(3)
+            }
+        }
+
+        // Default authoriser omits max_uses in JSON.
+        let p_default = produce("toy-list", &json!({}));
+        let v_default = verify("toy-list", &p_default, &listed());
+        assert_eq!(v_default["ok"], true, "{v_default}");
+        assert!(
+            v_default.get("max_uses").is_none(),
+            "default max_uses must be omitted: {v_default}"
+        );
+
+        // Custom authoriser returning Some(3) propagates max_uses into Verdict.
+        let preg = ProduceRegistry::new()
+            .signer(ToySigner("toy", KEY))
+            .claimant(NoClaim("multi"));
+        let vreg = VerifyRegistry::new()
+            .scheme(Toy("toy"))
+            .authoriser(MultiUse);
+        let preq = json!({
+            "auth_type": "toy-multi",
+            "domain": DOMAIN,
+            "action_hex": action(),
+            "args": {}
+        });
+        let pout: Value =
+            serde_json::from_str(&dispatch_produce(&preq.to_string(), &preg)).unwrap();
+        let payload_hex = pout["payload_hex"].as_str().unwrap();
+        let vreq = json!({
+            "auth_type": "toy-multi",
+            "payload_hex": payload_hex,
+            "domain": DOMAIN,
+            "action_hex": action(),
+            "config": {}
+        });
+        let vout: Value = serde_json::from_str(&dispatch_verify(&vreq.to_string(), &vreg)).unwrap();
+        assert_eq!(vout["ok"], true, "{vout}");
+        assert_eq!(vout["max_uses"], 3, "{vout}");
     }
 }

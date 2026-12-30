@@ -539,18 +539,47 @@ pub fn sleep_ms(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
+#[cfg(not(any(test, feature = "test-fake")))]
+#[derive(Clone, Copy, Default)]
+pub struct TestContext;
+
+#[cfg(not(any(test, feature = "test-fake")))]
+impl TestContext {
+    pub fn capture() -> Self {
+        Self
+    }
+
+    pub fn enter(&self) -> TestContextGuard {
+        TestContextGuard
+    }
+}
+
+#[cfg(not(any(test, feature = "test-fake")))]
+pub struct TestContextGuard;
+
+#[cfg(any(test, feature = "test-fake"))]
+pub use fake::{TestContext, TestContextGuard};
+
 #[cfg(any(test, feature = "test-fake"))]
 pub mod fake {
     use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
 
     use serde_json::Value;
 
     pub type Handler = Box<dyn Fn(&str, &str, &Value) -> Result<Value, String> + Send>;
+    pub type SyncHandler = Arc<dyn Fn(&str, &str, &Value) -> Result<Value, String> + Send + Sync>;
 
     pub const START_S: u64 = 1_700_000_000;
 
+    #[derive(Clone)]
+    enum StoredHandler {
+        Exclusive(Arc<Mutex<Option<Handler>>>),
+        Shared(SyncHandler),
+    }
+
     struct State {
-        handler: Option<Handler>,
+        handler: StoredHandler,
         calls: Vec<(String, Value)>,
         // The wait each call of `calls` was given, in ms.
         timeouts: Vec<i32>,
@@ -558,18 +587,57 @@ pub mod fake {
     }
 
     thread_local! {
-        static FAKE: RefCell<Option<State>> = const { RefCell::new(None) };
+        static FAKE: RefCell<Option<Arc<Mutex<State>>>> = const { RefCell::new(None) };
+    }
+
+    #[derive(Clone, Default)]
+    pub struct TestContext(Option<Arc<Mutex<State>>>);
+
+    pub struct TestContextGuard(Option<Arc<Mutex<State>>>);
+
+    impl Drop for TestContextGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            FAKE.with(|f| *f.borrow_mut() = prev);
+        }
+    }
+
+    impl TestContext {
+        pub fn capture() -> Self {
+            Self(FAKE.with(|f| f.borrow().as_ref().map(Arc::clone)))
+        }
+
+        pub fn enter(&self) -> TestContextGuard {
+            let prev = FAKE.with(|f| std::mem::replace(&mut *f.borrow_mut(), self.0.as_ref().map(Arc::clone)));
+            TestContextGuard(prev)
+        }
+    }
+
+    fn lock_state(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
+        state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn install(handler: Handler) {
-        FAKE.with(|f| {
-            *f.borrow_mut() = Some(State {
-                handler: Some(handler),
-                calls: Vec::new(),
-                timeouts: Vec::new(),
-                now_ms: START_S * 1000,
-            })
-        });
+        let state = Arc::new(Mutex::new(State {
+            handler: StoredHandler::Exclusive(Arc::new(Mutex::new(Some(handler)))),
+            calls: Vec::new(),
+            timeouts: Vec::new(),
+            now_ms: START_S * 1000,
+        }));
+        FAKE.with(|f| *f.borrow_mut() = Some(state));
+    }
+
+    pub fn install_sync<F>(handler: F)
+    where
+        F: Fn(&str, &str, &Value) -> Result<Value, String> + Send + Sync + 'static,
+    {
+        let state = Arc::new(Mutex::new(State {
+            handler: StoredHandler::Shared(Arc::new(handler)),
+            calls: Vec::new(),
+            timeouts: Vec::new(),
+            now_ms: START_S * 1000,
+        }));
+        FAKE.with(|f| *f.borrow_mut() = Some(state));
     }
 
     pub fn clear() {
@@ -580,7 +648,7 @@ pub mod fake {
         FAKE.with(|f| {
             f.borrow()
                 .as_ref()
-                .map(|s| s.calls.clone())
+                .map(|s| lock_state(s).calls.clone())
                 .unwrap_or_default()
         })
     }
@@ -595,7 +663,7 @@ pub mod fake {
         FAKE.with(|f| {
             f.borrow()
                 .as_ref()
-                .map(|s| s.timeouts.clone())
+                .map(|s| lock_state(s).timeouts.clone())
                 .unwrap_or_default()
         })
     }
@@ -605,7 +673,7 @@ pub mod fake {
     }
 
     pub(super) fn now_ms() -> Option<u64> {
-        FAKE.with(|f| f.borrow().as_ref().map(|s| s.now_ms))
+        FAKE.with(|f| f.borrow().as_ref().map(|s| lock_state(s).now_ms))
     }
 
     pub fn advance(s: u64) -> bool {
@@ -613,9 +681,9 @@ pub mod fake {
     }
 
     pub fn advance_ms(ms: u64) -> bool {
-        FAKE.with(|f| match f.borrow_mut().as_mut() {
+        FAKE.with(|f| match f.borrow().as_ref() {
             Some(st) => {
-                st.now_ms += ms;
+                lock_state(st).now_ms += ms;
                 true
             }
             None => false,
@@ -629,19 +697,34 @@ pub mod fake {
         timeout_ms: i32,
     ) -> Option<Result<Value, String>> {
         let handler = FAKE.with(|f| {
-            let mut g = f.borrow_mut();
-            let st = g.as_mut()?;
-            st.calls.push((method.to_string(), args.clone()));
-            st.timeouts.push(timeout_ms);
-            st.handler.take()
+            let g = f.borrow();
+            let st = g.as_ref()?;
+            let mut locked = lock_state(st);
+            let taken = match &locked.handler {
+                StoredHandler::Exclusive(slot) => {
+                    let h = slot.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+                    TakenHandler::Exclusive(Arc::clone(slot), h)
+                }
+                StoredHandler::Shared(h) => TakenHandler::Shared(Arc::clone(h)),
+            };
+            locked.calls.push((method.to_string(), args.clone()));
+            locked.timeouts.push(timeout_ms);
+            Some(taken)
         })?;
-        let r = handler(target, method, args);
-        FAKE.with(|f| {
-            if let Some(st) = f.borrow_mut().as_mut() {
-                st.handler = Some(handler);
+        let r = match handler {
+            TakenHandler::Exclusive(slot, h) => {
+                let res = h(target, method, args);
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+                res
             }
-        });
+            TakenHandler::Shared(h) => h(target, method, args),
+        };
         Some(r)
+    }
+
+    enum TakenHandler {
+        Exclusive(Arc<Mutex<Option<Handler>>>, Handler),
+        Shared(SyncHandler),
     }
 }
 
@@ -719,5 +802,24 @@ mod tests {
         // Subsequent init_as calls preserve the first-set origin.
         init_as("other_module", &[]);
         assert_eq!(origin(), "membership_allocation_module");
+    }
+
+    #[test]
+    fn reentrant_fake_handler_falls_through_without_deadlocking() {
+        fake::install(Box::new(|_, method, _| {
+            if method == "outer" {
+                let inner = call_libp2p("inner", &serde_json::json!([]), 1_000);
+                assert!(inner.is_err());
+                Ok(serde_json::json!("done"))
+            } else {
+                Ok(serde_json::json!("unexpected"))
+            }
+        }));
+        assert_eq!(
+            call_json("m", "outer", &serde_json::json!([]), 1_000).unwrap(),
+            serde_json::json!("done")
+        );
+        assert_eq!(fake::methods(), ["outer"]);
+        fake::clear();
     }
 }

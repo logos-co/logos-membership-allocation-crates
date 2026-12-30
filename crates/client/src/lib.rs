@@ -10,6 +10,12 @@ const REQUEST_TIMEOUT_MS: i64 = 350_000;
 const REQUEST_CALL_TIMEOUT_MS: i32 = 370_000;
 const PRODUCE_TIMEOUT_MS: i32 = 120_000;
 
+pub const SUBMIT_STREAM_TIMEOUT_MS: i64 = 15_000;
+pub const SUBMIT_CALL_TIMEOUT_MS: i32 = 25_000;
+pub const STATUS_STREAM_TIMEOUT_MS: i64 = 10_000;
+pub const STATUS_CALL_TIMEOUT_MS: i32 = 15_000;
+pub const DEFAULT_CLIENT_POLL_MS: u64 = 2_000;
+
 const DISCO_TIMEOUT_MS: i32 = 30_000;
 const NODE_TIMEOUT_MS: i32 = 30_000;
 const PEERS_TIMEOUT_MS: i32 = 10_000;
@@ -465,6 +471,109 @@ impl Failure {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcceptedJob {
+    pub job_id: String,
+    pub peer_id: String,
+    pub addrs: Vec<String>,
+    pub discovered: bool,
+    pub poll_after_ms: u64,
+    pub stage: Option<String>,
+    pub tx_hash: Option<String>,
+}
+
+impl AcceptedJob {
+    pub fn json(&self, peer_key: &str) -> Value {
+        let mut out = json!({
+            "status": "accepted",
+            "jobId": self.job_id,
+            peer_key: self.peer_id,
+            "addrs": self.addrs,
+            "discovered": self.discovered,
+            "pollAfterMs": self.poll_after_ms,
+        });
+        if let Some(stage) = &self.stage {
+            out["stage"] = json!(stage);
+        }
+        if let Some(tx_hash) = &self.tx_hash {
+            out["txHash"] = json!(tx_hash);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingJob {
+    pub job_id: String,
+    pub poll_after_ms: u64,
+    pub stage: Option<String>,
+    pub tx_hash: Option<String>,
+}
+
+impl PendingJob {
+    pub fn json(&self, peer_key: &str, peer_id: &str, discovered: bool) -> Value {
+        let mut out = json!({
+            "status": "accepted",
+            "jobId": self.job_id,
+            peer_key: peer_id,
+            "discovered": discovered,
+            "pollAfterMs": self.poll_after_ms,
+        });
+        if let Some(stage) = &self.stage {
+            out["stage"] = json!(stage);
+        }
+        if let Some(tx_hash) = &self.tx_hash {
+            out["txHash"] = json!(tx_hash);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Submission {
+    Granted(Value),
+    Accepted(AcceptedJob),
+}
+
+impl Submission {
+    pub fn into_json(self, peer_key: &str) -> Value {
+        match self {
+            Submission::Granted(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("status".to_owned(), json!("granted"));
+                }
+                v
+            }
+            Submission::Accepted(job) => job.json(peer_key),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobStatus {
+    Accepted(PendingJob),
+    Granted(Value),
+}
+
+impl JobStatus {
+    pub fn into_json(self, peer_key: &str, peer_id: &str, discovered: bool) -> Value {
+        match self {
+            JobStatus::Granted(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("status".to_owned(), json!("granted"));
+                }
+                v
+            }
+            JobStatus::Accepted(job) => job.json(peer_key, peer_id, discovered),
+        }
+    }
+}
+
+enum RawOutcome {
+    Granted(Value),
+    Accepted(PendingJob),
+}
+
 struct Ended {
     kind: Kind,
     message: String,
@@ -510,25 +619,52 @@ fn is_timeout(error: &str) -> bool {
     lower.contains("timeout") || lower.contains("timed out")
 }
 
-fn ask<A: ClientAction, M: AsRef<str>>(
+#[derive(Clone, Copy)]
+struct RpcTiming {
+    stream_timeout_ms: i64,
+    call_timeout_ms: i32,
+    timeout_note: Option<&'static str>,
+}
+
+const SUBMIT_TIMING: RpcTiming = RpcTiming {
+    stream_timeout_ms: SUBMIT_STREAM_TIMEOUT_MS,
+    call_timeout_ms: SUBMIT_CALL_TIMEOUT_MS,
+    timeout_note: None,
+};
+
+const STATUS_TIMING: RpcTiming = RpcTiming {
+    stream_timeout_ms: STATUS_STREAM_TIMEOUT_MS,
+    call_timeout_ms: STATUS_CALL_TIMEOUT_MS,
+    timeout_note: None,
+};
+
+const REQUEST_TIMING: RpcTiming = RpcTiming {
+    stream_timeout_ms: REQUEST_TIMEOUT_MS,
+    call_timeout_ms: REQUEST_CALL_TIMEOUT_MS,
+    timeout_note: Some("REQUEST_CALL_TIMEOUT_MS"),
+};
+
+fn ask_once<A: ClientAction, M: AsRef<str>>(
     action: &A,
     peer_id: &str,
     addrs: &[M],
     req: &SponsorRequest,
     request_b64: &str,
-) -> Result<Value, Ended> {
+    fallback_job_id: &str,
+    timing: RpcTiming,
+) -> Result<RawOutcome, Ended> {
     let mut pr_args = json!({
         "peerId": peer_id,
         "multiaddrs": null,
         "proto": A::CODEC,
         "requestB64": request_b64,
-        "timeoutMs": REQUEST_TIMEOUT_MS,
+        "timeoutMs": timing.stream_timeout_ms,
     });
     pr_args["multiaddrs"] = addrs.iter().map(|a| a.as_ref()).collect();
     let pr = match lp::call_node(
         "protocolRequest",
         &json!([pr_args.to_string()]),
-        REQUEST_CALL_TIMEOUT_MS,
+        timing.call_timeout_ms,
     ) {
         Ok(v) => v,
         Err(e)
@@ -543,10 +679,11 @@ fn ask<A: ClientAction, M: AsRef<str>>(
             return Err(Ended::unconfirmed_read(e, timeout));
         }
         Err(e) if is_timeout(&e) => {
-            return Err(Ended::unconfirmed_read(
-                format!("{e} (REQUEST_CALL_TIMEOUT_MS={REQUEST_CALL_TIMEOUT_MS}ms)"),
-                true,
-            ));
+            let msg = match timing.timeout_note {
+                Some(label) => format!("{e} ({label}={}ms)", timing.call_timeout_ms),
+                None => e,
+            };
+            return Err(Ended::unconfirmed_read(msg, true));
         }
         Err(e) => return Err(Ended::broken(e)),
     };
@@ -575,11 +712,132 @@ fn ask<A: ClientAction, M: AsRef<str>>(
             let result = resp
                 .result
                 .ok_or_else(|| unusable(format!("{} granted without a result", A::PROVIDER)))?;
-            action.grant(&result, peer_id).map_err(unusable)
+            action
+                .grant(&result, peer_id)
+                .map(RawOutcome::Granted)
+                .map_err(unusable)
+        }
+        Status::Accepted => {
+            let job_id = resp
+                .job_id
+                .map(|j| j.trim().to_owned())
+                .filter(|j| !j.is_empty())
+                .unwrap_or_else(|| fallback_job_id.to_owned());
+            let poll_after_ms = resp
+                .poll_after_ms
+                .filter(|&ms| ms > 0)
+                .unwrap_or(DEFAULT_CLIENT_POLL_MS);
+            Ok(RawOutcome::Accepted(PendingJob {
+                job_id,
+                poll_after_ms,
+                stage: resp.stage,
+                tx_hash: resp.tx_hash,
+            }))
         }
         Status::Refused => Err(replied(Kind::Refused, true, resp.message, resp.code)),
-        Status::NotSubmitted => Err(replied(Kind::NotSubmitted, true, resp.message, None)),
-        Status::Unconfirmed => Err(replied(Kind::Unconfirmed, false, resp.message, None)),
+        Status::NotSubmitted => Err(replied(Kind::NotSubmitted, true, resp.message, resp.code)),
+        Status::Unconfirmed => Err(replied(Kind::Unconfirmed, false, resp.message, resp.code)),
+    }
+}
+
+fn status_request(req: &SponsorRequest, job_id: &str) -> SponsorRequest {
+    let request_id = if req.request_id.is_empty() {
+        format!("status-{job_id}")
+    } else {
+        req.request_id.clone()
+    };
+    SponsorRequest {
+        request_id,
+        authentication_type: Vec::new(),
+        authentication_payload: Vec::new(),
+        action_kind: req.action_kind.clone(),
+        action: req.action.clone(),
+        scope: req.scope.clone(),
+        async_submit: false,
+        query_job_id: Some(job_id.to_owned()),
+    }
+}
+
+fn poll_until_settled<A: ClientAction, M: AsRef<str>>(
+    action: &A,
+    peer_id: &str,
+    addrs: &[M],
+    req: &SponsorRequest,
+    initial: PendingJob,
+) -> Result<Value, Ended> {
+    let job_id = initial.job_id;
+    let mut wait_ms = initial.poll_after_ms.clamp(50, 30_000);
+    let budget_ms = u64::try_from(REQUEST_TIMEOUT_MS).unwrap_or(350_000);
+    let deadline = now_ms().saturating_add(budget_ms);
+    let poll_req = status_request(req, &job_id);
+    let poll_b64 = b64(&poll_req.encode());
+    loop {
+        let now = now_ms();
+        if now >= deadline {
+            return Err(Ended {
+                kind: Kind::Unconfirmed,
+                message: format!("job {job_id} still pending after {REQUEST_TIMEOUT_MS}ms"),
+                code: Some("timeout".to_owned()),
+                replied: true,
+                next: false,
+            });
+        }
+        sleep_ms(wait_ms.min(deadline - now));
+        match ask_once(
+            action,
+            peer_id,
+            addrs,
+            &poll_req,
+            &poll_b64,
+            &job_id,
+            STATUS_TIMING,
+        ) {
+            Ok(RawOutcome::Granted(out)) => return Ok(out),
+            Ok(RawOutcome::Accepted(pending)) => {
+                wait_ms = pending.poll_after_ms.clamp(50, 30_000);
+            }
+            Err(ended)
+                if !ended.replied && matches!(ended.kind, Kind::NoProvider | Kind::Unconfirmed) =>
+            {
+                if now_ms() >= deadline {
+                    return Err(Ended {
+                        kind: Kind::Unconfirmed,
+                        message: ended.message,
+                        code: ended.code.or_else(|| Some("timeout".to_owned())),
+                        replied: true,
+                        next: false,
+                    });
+                }
+            }
+            Err(ended) => return Err(ended),
+        }
+    }
+}
+
+fn ask<A: ClientAction, M: AsRef<str>>(
+    action: &A,
+    peer_id: &str,
+    addrs: &[M],
+    req: &SponsorRequest,
+    request_b64: &str,
+    fallback_job_id: &str,
+) -> Result<Value, Ended> {
+    let timing = if req.async_submit {
+        SUBMIT_TIMING
+    } else {
+        REQUEST_TIMING
+    };
+    match ask_once(
+        action,
+        peer_id,
+        addrs,
+        req,
+        request_b64,
+        fallback_job_id,
+        timing,
+    )? {
+        RawOutcome::Granted(out) => Ok(out),
+        RawOutcome::Accepted(pending) => poll_until_settled(action, peer_id, addrs, req, pending),
     }
 }
 
@@ -639,22 +897,25 @@ pub struct Route<'a> {
     pub found: Option<&'a [Candidate]>,
 }
 
-pub fn request<A: ClientAction>(
-    action: &A,
+fn route_candidates<A, T, F>(
     route: &Route<'_>,
-    req: &SponsorRequest,
-) -> Result<Value, Failure> {
-    let request_b64 = b64(&req.encode());
-    let auth_type = String::from_utf8_lossy(&req.authentication_type);
+    scope: Option<&str>,
+    auth_type: &str,
+    mut try_candidate: F,
+) -> Result<T, Failure>
+where
+    A: ClientAction,
+    F: FnMut(&str, &[String], bool) -> Result<T, Ended>,
+{
     let mut tried: Vec<String> = Vec::new();
     let mut last: Option<(String, Ended)> = None;
     let mut discovery = None;
     let node = node_for_discovery(route.bootstrap_peers);
-    if let (true, Some(scope)) = (route.discover, req.scope.as_deref()) {
+    if let (true, Some(scope)) = (route.discover, scope) {
         let outcome = match (&node, route.found) {
             (Ok(()), Some([])) => Discovery::NoneAdvertising,
             (Ok(()), Some(found)) => Discovery::Found(found.to_vec()),
-            (Ok(()), None) => look(A::CODEC, scope, &auth_type).0,
+            (Ok(()), None) => look(A::CODEC, scope, auth_type).0,
             (Err(e), _) => Discovery::Unavailable(e.clone()),
         };
         match outcome {
@@ -662,11 +923,8 @@ pub fn request<A: ClientAction>(
                 let at = route.spread % found.len();
                 found.rotate_left(at);
                 for c in found {
-                    match ask(action, &c.peer_id, &c.addrs, req, &request_b64) {
-                        Ok(mut out) => {
-                            out["discovered"] = json!(true);
-                            return Ok(out);
-                        }
+                    match try_candidate(&c.peer_id, &c.addrs, true) {
+                        Ok(out) => return Ok(out),
                         Err(ended) if ended.next => {
                             tried.push(format!("{}: {}", c.peer_id, ended.message));
                             last = ended.replied.then_some((c.peer_id, ended));
@@ -684,7 +942,7 @@ pub fn request<A: ClientAction>(
                 }
             }
             outcome => {
-                tried.push(outcome.message(A::PROVIDER, scope, &auth_type));
+                tried.push(outcome.message(A::PROVIDER, scope, auth_type));
                 discovery = outcome.code();
             }
         }
@@ -705,11 +963,9 @@ pub fn request<A: ClientAction>(
                 discovery,
             });
         }
-        return match ask(action, peer_id, &[multiaddr], req, &request_b64) {
-            Ok(mut out) => {
-                out["discovered"] = json!(false);
-                Ok(out)
-            }
+        let addrs = [multiaddr.to_owned()];
+        return match try_candidate(peer_id, &addrs, false) {
+            Ok(out) => Ok(out),
             Err(ended) => Err(Failure {
                 kind: ended.kind,
                 error: if tried.is_empty() {
@@ -744,6 +1000,123 @@ pub fn request<A: ClientAction>(
             discovery,
         },
     })
+}
+
+pub fn submit<A: ClientAction>(
+    action: &A,
+    route: &Route<'_>,
+    req: &SponsorRequest,
+) -> Result<Submission, Failure> {
+    let mut async_req = req.clone();
+    async_req.async_submit = true;
+    async_req.query_job_id = None;
+    let request_b64 = b64(&async_req.encode());
+    let fallback_job_id = async_req.job_id();
+    let auth_type = String::from_utf8_lossy(&async_req.authentication_type);
+    route_candidates::<A, _, _>(
+        route,
+        async_req.scope.as_deref(),
+        &auth_type,
+        |peer_id, addrs, discovered| {
+            match ask_once(
+                action,
+                peer_id,
+                addrs,
+                &async_req,
+                &request_b64,
+                &fallback_job_id,
+                SUBMIT_TIMING,
+            )? {
+                RawOutcome::Granted(mut out) => {
+                    out["discovered"] = json!(discovered);
+                    Ok(Submission::Granted(out))
+                }
+                RawOutcome::Accepted(pending) => Ok(Submission::Accepted(AcceptedJob {
+                    job_id: pending.job_id,
+                    peer_id: peer_id.to_owned(),
+                    addrs: addrs.to_vec(),
+                    discovered,
+                    poll_after_ms: pending.poll_after_ms,
+                    stage: pending.stage,
+                    tx_hash: pending.tx_hash,
+                })),
+            }
+        },
+    )
+}
+
+pub fn query_status<A: ClientAction, M: AsRef<str>>(
+    action: &A,
+    peer_id: &str,
+    addrs: &[M],
+    discovered: bool,
+    bootstrap_peers: &[String],
+    req: &SponsorRequest,
+    job_id: &str,
+) -> Result<JobStatus, Failure> {
+    let trimmed = job_id.trim();
+    if trimmed.is_empty() {
+        return Err(Failure {
+            kind: Kind::Failed,
+            error: "jobId must not be empty".to_owned(),
+            provider: None,
+            code: None,
+            discovery: None,
+        });
+    }
+    if let Err(e) = bring_node_up(bootstrap_peers) {
+        return Err(Failure {
+            kind: Kind::NoProvider,
+            error: e,
+            provider: None,
+            code: None,
+            discovery: None,
+        });
+    }
+    let poll_req = status_request(req, trimmed);
+    let request_b64 = b64(&poll_req.encode());
+    match ask_once(
+        action,
+        peer_id,
+        addrs,
+        &poll_req,
+        &request_b64,
+        trimmed,
+        STATUS_TIMING,
+    ) {
+        Ok(RawOutcome::Granted(mut out)) => {
+            out["discovered"] = json!(discovered);
+            Ok(JobStatus::Granted(out))
+        }
+        Ok(RawOutcome::Accepted(pending)) => Ok(JobStatus::Accepted(pending)),
+        Err(ended) => Err(Failure {
+            kind: ended.kind,
+            error: ended.message,
+            provider: ended.replied.then(|| (peer_id.to_owned(), discovered)),
+            code: ended.code,
+            discovery: None,
+        }),
+    }
+}
+
+pub fn request<A: ClientAction>(
+    action: &A,
+    route: &Route<'_>,
+    req: &SponsorRequest,
+) -> Result<Value, Failure> {
+    let request_b64 = b64(&req.encode());
+    let fallback_job_id = req.job_id();
+    let auth_type = String::from_utf8_lossy(&req.authentication_type);
+    route_candidates::<A, _, _>(
+        route,
+        req.scope.as_deref(),
+        &auth_type,
+        |peer_id, addrs, discovered| {
+            let mut out = ask(action, peer_id, addrs, req, &request_b64, &fallback_job_id)?;
+            out["discovered"] = json!(discovered);
+            Ok(out)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -807,6 +1180,7 @@ mod tests {
                         message: message.map(str::to_owned),
                         result: (*status == Status::Granted).then(|| b"ok".to_vec()),
                         code: code.map(str::to_owned),
+                        ..Default::default()
                     }
                     .encode(),
                 };
@@ -1193,6 +1567,7 @@ mod tests {
                 message: None,
                 result: Some(b"ok".to_vec()),
                 code: None,
+                ..Default::default()
             }
             .encode()) })),
             m => Err(format!("unscripted {m}")),
@@ -1442,6 +1817,7 @@ mod tests {
             message: None,
             result: Some(b"ok".to_vec()),
             code: None,
+            ..Default::default()
         };
         for frame in [vec![0xff], other.encode()] {
             scripted(1, advertising(&["A", "B"], ""), Answer::Frame(frame));
@@ -1456,6 +1832,7 @@ mod tests {
             message: None,
             result: None,
             code: None,
+            ..Default::default()
         };
         scripted(
             1,
@@ -1578,6 +1955,232 @@ mod tests {
             auth(json!({ "authType": "t", "authProvider": "signer", "authArgs": { "key": "k" } }))
                 .unwrap(),
             ("t".to_string(), vec![0xbe, 0xef])
+        );
+        lp::fake::clear();
+    }
+
+    #[test]
+    fn submit_and_query_status_use_short_streams_and_rotate_on_queue_full() {
+        let peers = peers();
+        let found = [
+            Candidate {
+                peer_id: "A".into(),
+                addrs: vec!["/ip4/127.0.0.1/tcp/1".into()],
+            },
+            Candidate {
+                peer_id: "B".into(),
+                addrs: vec!["/ip4/127.0.0.1/tcp/2".into()],
+            },
+        ];
+        let route = Route {
+            discover: true,
+            configured: None,
+            spread: 0,
+            bootstrap_peers: &peers,
+            found: Some(&found),
+        };
+
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        lp::fake::install(Box::new(move |_, method, a| match method {
+            "createNode" | "start" => Ok(json!(true)),
+            "protocolRequest" => {
+                let args: Value = serde_json::from_str(a[0].as_str().unwrap()).unwrap();
+                let peer = args["peerId"].as_str().unwrap();
+                let wire = b64_decode(args["requestB64"].as_str().unwrap()).unwrap();
+                let decoded = SponsorRequest::decode(&wire).unwrap();
+                let resp = if let Some(job_id) = decoded.query_job_id {
+                    assert_eq!(args["timeoutMs"], STATUS_STREAM_TIMEOUT_MS);
+                    assert_eq!(peer, "B");
+                    assert_eq!(decoded.action, b"x");
+                    assert_eq!(decoded.scope.as_deref(), Some(SCOPE));
+                    let n = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n == 0 {
+                        SponsorResponse {
+                            request_id: decoded.request_id,
+                            status: Status::Accepted,
+                            job_id: Some(job_id),
+                            poll_after_ms: Some(1_500),
+                            stage: Some("submitted".into()),
+                            tx_hash: Some("deadbeef".into()),
+                            ..Default::default()
+                        }
+                    } else {
+                        SponsorResponse {
+                            request_id: decoded.request_id,
+                            status: Status::Granted,
+                            result: Some(b"done".to_vec()),
+                            job_id: Some(job_id),
+                            ..Default::default()
+                        }
+                    }
+                } else {
+                    assert!(decoded.async_submit);
+                    assert_eq!(args["timeoutMs"], SUBMIT_STREAM_TIMEOUT_MS);
+                    if peer == "A" {
+                        SponsorResponse {
+                            request_id: decoded.request_id,
+                            status: Status::NotSubmitted,
+                            message: Some("execution queue full".into()),
+                            code: Some("queue_full".into()),
+                            ..Default::default()
+                        }
+                    } else {
+                        let job_id = decoded.job_id();
+                        SponsorResponse {
+                            request_id: decoded.request_id,
+                            status: Status::Accepted,
+                            job_id: Some(job_id),
+                            poll_after_ms: Some(2_000),
+                            stage: Some("queued".into()),
+                            ..Default::default()
+                        }
+                    }
+                };
+                Ok(json!({ "responseB64": b64(&resp.encode()) }))
+            }
+            m => Err(format!("unscripted {m}")),
+        }));
+
+        let r = req();
+        let sub = submit(&Toy, &route, &r).unwrap();
+        let Submission::Accepted(job) = sub.clone() else {
+            panic!("expected Accepted, got {sub:?}");
+        };
+        assert_eq!(job.peer_id, "B");
+        assert!(job.discovered);
+        assert_eq!(job.job_id, r.job_id());
+        assert_eq!(job.stage.as_deref(), Some("queued"));
+        assert_eq!(sub.into_json("allocatorPeerId")["status"], "accepted");
+
+        let first = query_status(
+            &Toy,
+            &job.peer_id,
+            &job.addrs,
+            job.discovered,
+            &peers,
+            &r,
+            &job.job_id,
+        )
+        .unwrap();
+        let JobStatus::Accepted(pending) = first.clone() else {
+            panic!("expected Accepted, got {first:?}");
+        };
+        assert_eq!(pending.stage.as_deref(), Some("submitted"));
+        assert_eq!(pending.tx_hash.as_deref(), Some("deadbeef"));
+        assert_eq!(pending.poll_after_ms, 1_500);
+        assert_eq!(
+            first.into_json("allocatorPeerId", &job.peer_id, job.discovered)["txHash"],
+            "deadbeef"
+        );
+
+        let second = query_status(
+            &Toy,
+            &job.peer_id,
+            &job.addrs,
+            job.discovered,
+            &peers,
+            &r,
+            &job.job_id,
+        )
+        .unwrap();
+        assert_eq!(
+            second.clone(),
+            JobStatus::Granted(json!({ "by": "B", "got": "done", "discovered": true }))
+        );
+        assert_eq!(
+            second.into_json("allocatorPeerId", &job.peer_id, job.discovered)["status"],
+            "granted"
+        );
+        lp::fake::clear();
+    }
+
+    #[test]
+    fn request_polls_accepted_jobs_and_rotates_if_settled_not_submitted() {
+        let peers = peers();
+        let found = [
+            Candidate {
+                peer_id: "A".into(),
+                addrs: vec!["/ip4/127.0.0.1/tcp/1".into()],
+            },
+            Candidate {
+                peer_id: "B".into(),
+                addrs: vec!["/ip4/127.0.0.1/tcp/2".into()],
+            },
+        ];
+        let route = Route {
+            discover: true,
+            configured: None,
+            spread: 0,
+            bootstrap_peers: &peers,
+            found: Some(&found),
+        };
+        let a_polls = std::sync::atomic::AtomicUsize::new(0);
+        lp::fake::install(Box::new(move |_, method, a| match method {
+            "createNode" | "start" => Ok(json!(true)),
+            "protocolRequest" => {
+                let args: Value = serde_json::from_str(a[0].as_str().unwrap()).unwrap();
+                let peer = args["peerId"].as_str().unwrap();
+                let wire = b64_decode(args["requestB64"].as_str().unwrap()).unwrap();
+                let decoded = SponsorRequest::decode(&wire).unwrap();
+                let computed_job_id = decoded.job_id();
+                let resp = match (peer, decoded.query_job_id) {
+                    ("A", None) => SponsorResponse {
+                        request_id: decoded.request_id,
+                        status: Status::Accepted,
+                        job_id: Some(computed_job_id),
+                        poll_after_ms: Some(1_000),
+                        stage: Some("queued".into()),
+                        ..Default::default()
+                    },
+                    ("A", Some(job_id)) => {
+                        let n = a_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n == 0 {
+                            SponsorResponse {
+                                request_id: decoded.request_id,
+                                status: Status::Accepted,
+                                job_id: Some(job_id),
+                                poll_after_ms: Some(1_000),
+                                stage: Some("submitting".into()),
+                                ..Default::default()
+                            }
+                        } else {
+                            SponsorResponse {
+                                request_id: decoded.request_id,
+                                status: Status::NotSubmitted,
+                                message: Some("payer out of funds".into()),
+                                job_id: Some(job_id),
+                                ..Default::default()
+                            }
+                        }
+                    }
+                    ("B", None) => SponsorResponse {
+                        request_id: decoded.request_id,
+                        status: Status::Accepted,
+                        job_id: Some(computed_job_id),
+                        poll_after_ms: Some(500),
+                        stage: Some("submitted".into()),
+                        ..Default::default()
+                    },
+                    ("B", Some(job_id)) => SponsorResponse {
+                        request_id: decoded.request_id,
+                        status: Status::Granted,
+                        result: Some(b"ok-from-b".to_vec()),
+                        job_id: Some(job_id),
+                        ..Default::default()
+                    },
+                    other => panic!("unexpected {other:?}"),
+                };
+                Ok(json!({ "responseB64": b64(&resp.encode()) }))
+            }
+            m => Err(format!("unscripted {m}")),
+        }));
+
+        let mut async_req = req();
+        async_req.async_submit = true;
+        let out = request(&Toy, &route, &async_req).unwrap();
+        assert_eq!(
+            out,
+            json!({ "by": "B", "got": "ok-from-b", "discovered": true })
         );
         lp::fake::clear();
     }

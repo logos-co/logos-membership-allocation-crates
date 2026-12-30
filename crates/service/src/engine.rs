@@ -1,7 +1,6 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 
 use auth_vector::{AuthType, Verdict, VerifyRegistry, VerifyRequest, VerifyRequestRef};
 use paymaster_lp as lp;
@@ -10,6 +9,7 @@ use paymaster_wire::service_data;
 use serde_json::{json, Value};
 
 use crate::advert::{served_pairs, AdBoard, AdSpec, Advertiser};
+use crate::jobs::{ActiveJob, JobStage, JobStore, LookupJob, TerminalJob};
 use crate::live::{advertise_args, go_live, worker_loop, ServeState};
 use crate::lock;
 use crate::nullifiers::NullifierStore;
@@ -18,6 +18,9 @@ const AUTH_VERIFY_TIMEOUT_MS: i32 = 30_000;
 const MAX_IN_FLIGHT_STREAMS: usize = 32;
 pub const DEFAULT_CONFIRM_BUDGET_S: u64 = 150;
 pub const DEFAULT_MAX_EXEC_QUEUE: usize = 4;
+pub const DEFAULT_POLL_AFTER_MS: u64 = 2_000;
+pub const QUEUE_FULL_CODE: &str = "queue_full";
+pub const UNKNOWN_JOB_CODE: &str = "unknown_job";
 
 #[derive(Debug)]
 pub enum ExecError {
@@ -53,6 +56,7 @@ impl Refusal {
         }
     }
 }
+
 pub struct Spend {
     pub uses: u32,
     pub tie: Option<String>,
@@ -104,9 +108,9 @@ pub struct Configured<C> {
 
 pub trait Service: Send + Sync + 'static {
     type Cfg: Send + Sync + 'static;
-    type Body;
-    type Job;
-    type Grant;
+    type Body: Send + Sync + 'static;
+    type Job: Send + Sync + 'static;
+    type Grant: Send + 'static;
 
     const NAME: &'static str;
     const CODEC: &'static str;
@@ -135,6 +139,16 @@ pub trait Service: Send + Sync + 'static {
         job: &Self::Job,
         confirm_budget_s: u64,
     ) -> Result<Self::Grant, ExecError>;
+    fn execute_with_progress(
+        &self,
+        cfg: &Self::Cfg,
+        body: &Self::Body,
+        job: &Self::Job,
+        confirm_budget_s: u64,
+        _on_submitted: &mut dyn FnMut(&str),
+    ) -> Result<Self::Grant, ExecError> {
+        self.execute(cfg, body, job, confirm_budget_s)
+    }
     fn encode_grant(&self, grant: &Self::Grant) -> Vec<u8>;
 }
 
@@ -145,42 +159,43 @@ struct Served<C> {
     auth_verifiers: HashMap<String, (Option<String>, Option<Value>)>,
 }
 
-pub struct Engine<S: Service> {
+struct QueuedTask<C, B, J> {
+    job_id: String,
+    served: Arc<Served<C>>,
+    body: B,
+    job: J,
+    test_ctx: lp::TestContext,
+}
+
+struct Runtime<C, B, J> {
+    nullifiers: NullifierStore,
+    jobs: JobStore,
+    queue: VecDeque<QueuedTask<C, B, J>>,
+    worker_running: bool,
+}
+
+impl<C, B, J> Default for Runtime<C, B, J> {
+    fn default() -> Self {
+        Self {
+            nullifiers: NullifierStore::default(),
+            jobs: JobStore::default(),
+            queue: VecDeque::new(),
+            worker_running: false,
+        }
+    }
+}
+
+struct Inner<S: Service> {
     service: S,
     vectors: VerifyRegistry,
     served: Mutex<Option<Arc<Served<S::Cfg>>>>,
-    nullifiers: Mutex<NullifierStore>,
-    executing: Mutex<()>,
-    exec_queued: AtomicUsize,
+    runtime: Mutex<Runtime<S::Cfg, S::Body, S::Job>>,
+    runtime_cv: Condvar,
     ads: AdBoard,
 }
 
-struct InFlightGuard<'a>(&'a AtomicUsize);
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-fn try_claim_slot(counter: &AtomicUsize, limit: usize) -> Option<InFlightGuard<'_>> {
-    let mut cur = counter.load(Ordering::SeqCst);
-    loop {
-        if cur >= limit {
-            return None;
-        }
-        match counter.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return Some(InFlightGuard(counter)),
-            Err(observed) => cur = observed,
-        }
-    }
-}
-
-enum Outcome<G> {
-    Granted(G),
-    Refused(Refusal, String),
-    NotSubmitted(String),
-    Unconfirmed(String),
+pub struct Engine<S: Service> {
+    inner: Arc<Inner<S>>,
 }
 
 fn ask_verifier(module: &str, req: &VerifyRequestRef<'_>) -> Result<Verdict, String> {
@@ -194,6 +209,63 @@ fn ask_verifier(module: &str, req: &VerifyRequestRef<'_>) -> Result<Verdict, Str
     auth_vector::parse_verdict(&reply)
 }
 
+fn accepted_response(
+    request_id: String,
+    job_id: String,
+    stage: JobStage,
+    tx_hash: Option<String>,
+) -> SponsorResponse {
+    SponsorResponse {
+        request_id,
+        status: Status::Accepted,
+        job_id: Some(job_id),
+        poll_after_ms: Some(DEFAULT_POLL_AFTER_MS),
+        stage: Some(stage.as_str().to_owned()),
+        tx_hash,
+        ..Default::default()
+    }
+}
+
+fn terminal_response(
+    request_id: String,
+    job_id: Option<String>,
+    outcome: TerminalJob,
+) -> SponsorResponse {
+    match outcome {
+        TerminalJob::Granted(bytes) => SponsorResponse {
+            request_id,
+            status: Status::Granted,
+            result: Some(bytes),
+            job_id,
+            ..Default::default()
+        },
+        TerminalJob::NotSubmitted(message) => SponsorResponse {
+            request_id,
+            status: Status::NotSubmitted,
+            message: Some(message),
+            job_id,
+            ..Default::default()
+        },
+        TerminalJob::Unconfirmed(message) => SponsorResponse {
+            request_id,
+            status: Status::Unconfirmed,
+            message: Some(message),
+            job_id,
+            ..Default::default()
+        },
+    }
+}
+
+fn refused_response(request_id: String, code: Refusal, message: String) -> SponsorResponse {
+    SponsorResponse {
+        request_id,
+        status: Status::Refused,
+        message: Some(message),
+        code: Some(code.code().to_owned()),
+        ..Default::default()
+    }
+}
+
 impl<S: Service> Engine<S> {
     pub fn new(service: S) -> Self {
         Self::with_vectors(service, VerifyRegistry::new())
@@ -201,32 +273,41 @@ impl<S: Service> Engine<S> {
 
     pub fn with_vectors(service: S, vectors: VerifyRegistry) -> Self {
         Engine {
-            service,
-            vectors,
-            served: Mutex::new(None),
-            nullifiers: Mutex::default(),
-            executing: Mutex::new(()),
-            exec_queued: AtomicUsize::new(0),
-            ads: AdBoard::default(),
+            inner: Arc::new(Inner {
+                service,
+                vectors,
+                served: Mutex::new(None),
+                runtime: Mutex::default(),
+                runtime_cv: Condvar::new(),
+                ads: AdBoard::default(),
+            }),
         }
     }
 
     pub fn service(&self) -> &S {
-        &self.service
+        &self.inner.service
     }
 
-    pub fn serve(
-        self: &Arc<Self>,
-        state: &mut ServeState,
-        args_json: &str,
-    ) -> Result<Value, String> {
+    /// Waits for all queued and running background execution jobs to drain.
+    pub fn wait_idle(&self) {
+        let mut rt = lock(&self.inner.runtime);
+        while rt.worker_running || !rt.queue.is_empty() {
+            rt = self
+                .inner
+                .runtime_cv
+                .wait(rt)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub fn serve(&self, state: &mut ServeState, args_json: &str) -> Result<Value, String> {
         let mut a: Value =
             serde_json::from_str(args_json).map_err(|e| format!("serve args: {e}"))?;
         let Configured {
             cfg,
             scopes,
             mut reply,
-        } = self.service.configure(&a)?;
+        } = self.inner.service.configure(&a)?;
         let confirm_budget_s = match a.get("confirmBudgetSec") {
             None | Some(Value::Null) => DEFAULT_CONFIRM_BUDGET_S,
             Some(v) => v
@@ -260,7 +341,7 @@ impl<S: Service> Engine<S> {
                     let module = match v.get_mut("module").map(Value::take) {
                         None | Some(Value::Null) => {
                             let (scheme, authoriser) = AuthType::parse(&atype)
-                                .and_then(|t| self.vectors.resolve(&t))
+                                .and_then(|t| self.inner.vectors.resolve(&t))
                                 .map_err(|e| {
                                     format!("authVerifiers['{atype}'] needs a module: {e}")
                                 })?;
@@ -298,15 +379,24 @@ impl<S: Service> Engine<S> {
             .get("consumedNullifiersPath")
             .and_then(Value::as_str)
             .unwrap_or("");
-        lock(&self.nullifiers)
-            .open(nullifiers_path)
-            .map_err(|e| format!("nullifier store: {e}"))?;
-        *lock(&self.served) = Some(Arc::new(Served {
+        let served = Arc::new(Served {
             service: cfg,
             confirm_budget_s,
             max_exec_queue,
             auth_verifiers,
-        }));
+        });
+
+        let recovered = {
+            let mut rt = lock(&self.inner.runtime);
+            rt.nullifiers
+                .open(nullifiers_path)
+                .map_err(|e| format!("nullifier store: {e}"))?;
+            rt.jobs
+                .open(nullifiers_path)
+                .map_err(|e| format!("job store: {e}"))?
+        };
+        *lock(&self.inner.served) = Some(Arc::clone(&served));
+        self.recover_jobs(&served, recovered)?;
 
         reply["mounted"] = json!(true);
         reply["advertised"] = json!(false);
@@ -320,22 +410,148 @@ impl<S: Service> Engine<S> {
         });
         if let Some(advertiser) = go_live(
             state,
-            &self.ads,
+            &self.inner.ads,
             S::CODEC,
             wanted,
             advertise_wanted,
             &mut reply,
         )? {
-            let engine = Arc::clone(self);
-            std::thread::spawn(move || engine.worker_loop(advertiser));
+            let inner = Arc::clone(&self.inner);
+            std::thread::spawn(move || Inner::serve_worker_loop(inner, advertiser));
         }
         Ok(reply)
     }
 
-    fn worker_loop(self: Arc<Self>, advertiser: Advertiser) {
-        let engine = Arc::clone(&self);
-        let handler: crate::live::Handler =
-            Arc::new(move |req, peer_id| engine.handle_request(req, peer_id));
+    /// Reconciles active jobs persisted across a restart before `serve` accepts new traffic:
+    /// - `Queued` jobs never entered `execute()`, so if settled on-chain they become `Granted`;
+    ///   otherwise admissible jobs are re-enqueued onto the background worker, and inadmissible
+    ///   ones (e.g. scope dropped on restart) are dropped without burning their nullifiers.
+    /// - `Submitting` / `Submitted` jobs crashed while an RPC may have been in flight (their
+    ///   nullifiers are already in `NullifierStore`); if settled on-chain they become `Granted`,
+    ///   otherwise `Unconfirmed` (upgradable via `settled()` on later `QueryStatus` polls).
+    fn recover_jobs(&self, served: &Arc<Served<S::Cfg>>, recovered: Vec<ActiveJob>) -> Result<(), String> {
+        if recovered.is_empty() {
+            return Ok(());
+        }
+        let test_ctx = lp::TestContext::capture();
+        let mut to_enqueue: Vec<(ActiveJob, S::Body, S::Job)> = Vec::new();
+        let mut to_commit_granted: Vec<(ActiveJob, Vec<u8>)> = Vec::new();
+        let mut to_unconfirmed: Vec<(String, String)> = Vec::new();
+
+        for job in recovered {
+            if job.action_kind != S::ACTION_KIND {
+                continue;
+            }
+            let parsed = self
+                .inner
+                .service
+                .parse(&job.action)
+                .ok()
+                .filter(|b| self.inner.service.precheck(b).is_ok())
+                .and_then(|b| {
+                    self.inner
+                        .service
+                        .admit(&served.service, job.scope.as_deref(), &b)
+                        .ok()
+                        .map(|j| (b, j))
+                });
+
+            match (job.stage, parsed) {
+                (JobStage::Queued, Some((body, admitted))) => {
+                    if let Some(grant) =
+                        self.inner.service.settled(&served.service, &body, &admitted)
+                    {
+                        let bytes = self.inner.service.encode_grant(&grant);
+                        to_commit_granted.push((job, bytes));
+                    } else {
+                        to_enqueue.push((job, body, admitted));
+                    }
+                }
+                (JobStage::Queued, None) => {
+                    // Scope no longer served; never submitted, so leave NullifierStore untouched.
+                }
+                (JobStage::Submitting | JobStage::Submitted, Some((body, admitted))) => {
+                    if let Some(grant) =
+                        self.inner.service.settled(&served.service, &body, &admitted)
+                    {
+                        let bytes = self.inner.service.encode_grant(&grant);
+                        to_commit_granted.push((job, bytes));
+                    } else {
+                        to_unconfirmed.push((
+                            job.job_id,
+                            "allocator restarted while registration was in flight; it may still land"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                (JobStage::Submitting | JobStage::Submitted, None) => {
+                    to_unconfirmed.push((
+                        job.job_id,
+                        "allocator restarted while registration was in flight; it may still land"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+
+        let spawn_worker = {
+            let mut rt = lock(&self.inner.runtime);
+            for (job, bytes) in to_commit_granted {
+                for key in &job.reserved_nullifiers {
+                    let _ = rt.nullifiers.reserve(key);
+                }
+                rt.jobs.record_terminal(job.job_id, TerminalJob::Granted(bytes));
+            }
+            for (job_id, why) in to_unconfirmed {
+                rt.jobs
+                    .record_terminal(job_id, TerminalJob::Unconfirmed(why));
+            }
+            for (job, body, admitted) in to_enqueue {
+                let job_id = job.job_id.clone();
+                rt.jobs.insert_queued(job)?;
+                rt.queue.push_back(QueuedTask {
+                    job_id,
+                    served: Arc::clone(served),
+                    body,
+                    job: admitted,
+                    test_ctx: test_ctx.clone(),
+                });
+            }
+            rt.jobs.flush()?;
+            if !rt.queue.is_empty() && !rt.worker_running {
+                rt.worker_running = true;
+                true
+            } else {
+                false
+            }
+        };
+        if spawn_worker {
+            Inner::spawn_worker(Arc::clone(&self.inner));
+        }
+        Ok(())
+    }
+
+    pub fn handle_request(&self, buf: &[u8], peer_id: Option<&str>) -> Vec<u8> {
+        let resp = match SponsorRequest::decode(buf) {
+            Ok(req) => self.inner.dispatch(req, peer_id),
+            Err(e) => refused_response(String::new(), Refusal::Decode, format!("decode error: {e}")),
+        };
+        resp.encode()
+    }
+}
+
+impl<S: Service> Inner<S> {
+    fn serve_worker_loop(self: Arc<Self>, advertiser: Advertiser) {
+        let inner = Arc::clone(&self);
+        let handler: crate::live::Handler = Arc::new(move |req, peer_id| {
+            let resp = match SponsorRequest::decode(req) {
+                Ok(parsed) => inner.dispatch(parsed, peer_id),
+                Err(e) => {
+                    refused_response(String::new(), Refusal::Decode, format!("decode error: {e}"))
+                }
+            };
+            resp.encode()
+        });
         worker_loop(
             S::NAME,
             S::CODEC,
@@ -346,85 +562,278 @@ impl<S: Service> Engine<S> {
         );
     }
 
-    fn release(&self, keys: &[String]) -> String {
-        let mut store = lock(&self.nullifiers);
-        let mut note = String::new();
-        for key in keys {
-            if let Err(e) = store.release(key) {
-                note = format!("; nullifier store: {e}");
-            }
+    fn spawn_worker(inner: Arc<Self>) {
+        let fallback = Arc::clone(&inner);
+        if std::thread::Builder::new()
+            .name(format!("{}-exec", S::NAME))
+            .spawn(move || Self::run_worker(&inner))
+            .is_err()
+        {
+            Self::run_worker(&fallback);
         }
-        note
     }
 
-    pub fn handle_request(&self, buf: &[u8], peer_id: Option<&str>) -> Vec<u8> {
-        let (request_id, outcome) = match SponsorRequest::decode(buf) {
-            Ok(req) => {
-                let outcome = self.decide(&req, peer_id);
-                (req.request_id, outcome)
+    fn run_worker(inner: &Arc<Self>) {
+        loop {
+            let task = {
+                let mut rt = lock(&inner.runtime);
+                let Some(task) = rt.queue.pop_front() else {
+                    rt.worker_running = false;
+                    inner.runtime_cv.notify_all();
+                    return;
+                };
+                let keys = match rt.jobs.mark_submitting(&task.job_id) {
+                    Ok(Some(keys)) => keys,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        rt.jobs.finish(
+                            &task.job_id,
+                            TerminalJob::NotSubmitted(format!("job store: {e}")),
+                        );
+                        inner.runtime_cv.notify_all();
+                        continue;
+                    }
+                };
+                let mut committed: Vec<String> = Vec::new();
+                let mut store_err = None;
+                for key in keys {
+                    match rt.nullifiers.reserve(&key) {
+                        Ok(true) => committed.push(key),
+                        Ok(false) => {}
+                        Err(e) => {
+                            store_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = store_err {
+                    for key in &committed {
+                        let _ = rt.nullifiers.release(key);
+                    }
+                    rt.jobs.finish(
+                        &task.job_id,
+                        TerminalJob::NotSubmitted(format!("nullifier store: {e}")),
+                    );
+                    inner.runtime_cv.notify_all();
+                    continue;
+                }
+                task
+            };
+
+            let _test_guard = task.test_ctx.enter();
+            let job_id = task.job_id.clone();
+            let exec_result = inner.service.execute_with_progress(
+                &task.served.service,
+                &task.body,
+                &task.job,
+                task.served.confirm_budget_s,
+                &mut |tx_hash| {
+                    lock(&inner.runtime).jobs.mark_submitted(&job_id, tx_hash);
+                },
+            );
+
+            let mut rt = lock(&inner.runtime);
+            match exec_result {
+                Ok(grant) => {
+                    let bytes = inner.service.encode_grant(&grant);
+                    rt.jobs.finish(&task.job_id, TerminalJob::Granted(bytes));
+                }
+                Err(ExecError::NotSubmitted(why)) => {
+                    let active = rt
+                        .jobs
+                        .finish(&task.job_id, TerminalJob::NotSubmitted(why.clone()));
+                    let mut note = String::new();
+                    if let Some(active) = active {
+                        for key in &active.reserved_nullifiers {
+                            if let Err(e) = rt.nullifiers.release(key) {
+                                note = format!("; nullifier store: {e}");
+                            }
+                        }
+                    }
+                    if !note.is_empty() {
+                        rt.jobs.record_terminal(
+                            task.job_id,
+                            TerminalJob::NotSubmitted(format!("{why}{note}")),
+                        );
+                    }
+                }
+                Err(ExecError::Unconfirmed(why)) => {
+                    rt.jobs.finish(&task.job_id, TerminalJob::Unconfirmed(why));
+                }
             }
-            Err(e) => (
-                String::new(),
-                Outcome::Refused(Refusal::Decode, format!("decode error: {e}")),
-            ),
-        };
-        let (status, message, result, code) = match outcome {
-            Outcome::Granted(grant) => (
-                Status::Granted,
-                None,
-                Some(self.service.encode_grant(&grant)),
-                None,
-            ),
-            Outcome::Refused(code, message) => {
-                (Status::Refused, Some(message), None, Some(code.code()))
-            }
-            Outcome::NotSubmitted(message) => (Status::NotSubmitted, Some(message), None, None),
-            Outcome::Unconfirmed(message) => (Status::Unconfirmed, Some(message), None, None),
-        };
-        SponsorResponse {
-            request_id,
-            status,
-            message,
-            result,
-            code: code.map(str::to_owned),
+            inner.runtime_cv.notify_all();
         }
-        .encode()
     }
 
-    fn decide(&self, req: &SponsorRequest, peer_id: Option<&str>) -> Outcome<S::Grant> {
-        use Outcome::Refused;
+    fn dispatch(self: &Arc<Self>, req: SponsorRequest, peer_id: Option<&str>) -> SponsorResponse {
+        if let Some(query_job_id) = req.query_job_id.clone() {
+            return self.handle_query_status(req, &query_job_id);
+        }
+        self.handle_submit(req, peer_id)
+    }
+
+    fn settled_bytes_for(
+        &self,
+        served: &Served<S::Cfg>,
+        scope: Option<&str>,
+        action: &[u8],
+    ) -> Option<Vec<u8>> {
+        if action.is_empty() {
+            return None;
+        }
+        let body = self.service.parse(action).ok()?;
+        self.service.precheck(&body).ok()?;
+        let job = self.service.admit(&served.service, scope, &body).ok()?;
+        let grant = self.service.settled(&served.service, &body, &job)?;
+        Some(self.service.encode_grant(&grant))
+    }
+
+    fn handle_query_status(
+        &self,
+        req: SponsorRequest,
+        query_job_id: &str,
+    ) -> SponsorResponse {
+        let request_id = req.request_id;
         if req.action_kind != S::ACTION_KIND {
-            return Refused(
+            return refused_response(
+                request_id,
+                Refusal::ScopeNotServed,
+                format!("action kind not served: {}", req.action_kind),
+            );
+        }
+        let Some(served) = lock(&self.served).as_ref().map(Arc::clone) else {
+            return refused_response(
+                request_id,
+                Refusal::Unconfigured,
+                "service not configured".to_owned(),
+            );
+        };
+        let trimmed = query_job_id.trim();
+        if trimmed.is_empty() {
+            return refused_response(
+                request_id,
+                Refusal::Invalid,
+                "query_job_id must not be empty".to_owned(),
+            );
+        }
+
+        let current = lock(&self.runtime).jobs.lookup(trimmed);
+        match current {
+            LookupJob::Active { stage, tx_hash } => {
+                accepted_response(request_id, trimmed.to_owned(), stage, tx_hash)
+            }
+            LookupJob::Terminal(TerminalJob::Granted(bytes)) => {
+                terminal_response(request_id, Some(trimmed.to_owned()), TerminalJob::Granted(bytes))
+            }
+            LookupJob::Terminal(TerminalJob::NotSubmitted(why)) => terminal_response(
+                request_id,
+                Some(trimmed.to_owned()),
+                TerminalJob::NotSubmitted(why),
+            ),
+            LookupJob::Terminal(TerminalJob::Unconfirmed(why)) => {
+                if let Some(bytes) =
+                    self.settled_bytes_for(&served, req.scope.as_deref(), &req.action)
+                {
+                    lock(&self.runtime)
+                        .jobs
+                        .record_terminal(trimmed.to_owned(), TerminalJob::Granted(bytes.clone()));
+                    return terminal_response(
+                        request_id,
+                        Some(trimmed.to_owned()),
+                        TerminalJob::Granted(bytes),
+                    );
+                }
+                terminal_response(
+                    request_id,
+                    Some(trimmed.to_owned()),
+                    TerminalJob::Unconfirmed(why),
+                )
+            }
+            LookupJob::Unknown => {
+                if let Some(bytes) =
+                    self.settled_bytes_for(&served, req.scope.as_deref(), &req.action)
+                {
+                    lock(&self.runtime)
+                        .jobs
+                        .record_terminal(trimmed.to_owned(), TerminalJob::Granted(bytes.clone()));
+                    return terminal_response(
+                        request_id,
+                        Some(trimmed.to_owned()),
+                        TerminalJob::Granted(bytes),
+                    );
+                }
+                SponsorResponse {
+                    request_id,
+                    status: Status::NotSubmitted,
+                    message: Some(format!("unknown job: {trimmed}")),
+                    code: Some(UNKNOWN_JOB_CODE.to_owned()),
+                    job_id: Some(trimmed.to_owned()),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
+    fn await_job(&self, request_id: String, job_id: &str) -> SponsorResponse {
+        let mut rt = lock(&self.runtime);
+        loop {
+            match rt.jobs.lookup(job_id) {
+                LookupJob::Active { .. } => {
+                    rt = self.runtime_cv.wait(rt).unwrap_or_else(|e| e.into_inner());
+                }
+                LookupJob::Terminal(done) => {
+                    return terminal_response(request_id, None, done);
+                }
+                LookupJob::Unknown => {
+                    return SponsorResponse {
+                        request_id,
+                        status: Status::Unconfirmed,
+                        message: Some("job state lost while awaiting completion".to_owned()),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+    }
+
+    fn handle_submit(self: &Arc<Self>, req: SponsorRequest, peer_id: Option<&str>) -> SponsorResponse {
+        if req.action_kind != S::ACTION_KIND {
+            return refused_response(
+                req.request_id,
                 Refusal::ScopeNotServed,
                 format!("action kind not served: {}", req.action_kind),
             );
         }
         let body = match self.service.parse(&req.action) {
             Ok(b) => b,
-            Err(why) => return Refused(Refusal::Invalid, why),
+            Err(why) => return refused_response(req.request_id, Refusal::Invalid, why),
         };
         if let Err(why) = self.service.precheck(&body) {
-            return Refused(Refusal::Invalid, why);
+            return refused_response(req.request_id, Refusal::Invalid, why);
         }
 
         let Some(served) = lock(&self.served).as_ref().map(Arc::clone) else {
-            return Refused(Refusal::Unconfigured, "service not configured".to_owned());
+            return refused_response(
+                req.request_id,
+                Refusal::Unconfigured,
+                "service not configured".to_owned(),
+            );
         };
         let cfg = &served.service;
 
         let job = match self.service.admit(cfg, req.scope.as_deref(), &body) {
             Ok(j) => j,
-            Err(d) => return Refused(d.code, d.message),
+            Err(d) => return refused_response(req.request_id, d.code, d.message),
         };
 
         let auth_type = String::from_utf8_lossy(&req.authentication_type);
-        let mut reserved: Vec<String> = Vec::new();
-        let mut _queue_slot: Option<InFlightGuard<'_>> = None;
+        let mut verified_nullifier: Option<(String, Spend)> = None;
 
         if !served.auth_verifiers.is_empty() {
             let Some((module, verifier_config)) = served.auth_verifiers.get(auth_type.as_ref())
             else {
-                return Refused(
+                return refused_response(
+                    req.request_id,
                     Refusal::AuthTypeNotServed,
                     format!("unsupported authentication_type: '{auth_type}'"),
                 );
@@ -461,13 +870,19 @@ impl<S: Service> Engine<S> {
             };
             let verdict = match verdict {
                 Ok(v) => v,
-                Err(e) => return Refused(Refusal::Verifier, format!("{}: {e}", verifier())),
+                Err(e) => {
+                    return refused_response(
+                        req.request_id,
+                        Refusal::Verifier,
+                        format!("{}: {e}", verifier()),
+                    )
+                }
             };
             if !verdict.ok {
                 let reason = verdict
                     .reason
                     .unwrap_or_else(|| "verifier rejected the request".to_owned());
-                return Refused(Refusal::AuthRejected, reason);
+                return refused_response(req.request_id, Refusal::AuthRejected, reason);
             }
             if let Some(nul) = verdict.nullifier {
                 let nul = nul.trim().to_lowercase();
@@ -476,7 +891,8 @@ impl<S: Service> Engine<S> {
                         c.is_whitespace() || c.is_control() || c == USE_MARK || c == TIE_MARK
                     })
                 {
-                    return Refused(
+                    return refused_response(
+                        req.request_id,
                         Refusal::Verifier,
                         format!("{}: malformed nullifier", verifier()),
                     );
@@ -484,106 +900,194 @@ impl<S: Service> Engine<S> {
                 let base =
                     auth_vector::namespaced_nullifier(self.service.scope(&job), &auth_type, &nul);
                 let spend = self.service.spend(cfg, &body, &job);
+                verified_nullifier = Some((base, spend));
+            }
+        }
+
+        let job_id = req.job_id();
+        let request_id = req.request_id.clone();
+
+        // Pre-check whether a permanently spent nullifier is already settled on-chain outside the
+        // runtime lock before attempting to reserve a fresh slot.
+        let need_settled_check = {
+            let rt = lock(&self.runtime);
+            if let Some((base, spend)) = &verified_nullifier {
                 let tie_prefix = format!("{base}{TIE_MARK}");
-                let (used, free, tied) = {
-                    let store = lock(&self.nullifiers);
-                    let mut used = 0u32;
-                    let mut free = None;
-                    for k in 0..spend.uses.max(1) {
-                        let key = use_key(&base, k);
-                        if store.is_spent(&key) {
-                            used += 1;
-                        } else if free.is_none() {
-                            free = Some(key.into_owned());
-                        }
-                    }
-                    (used, free, store.suffix_of(&tie_prefix).map(str::to_owned))
-                };
-                if let (Some(want), Some(tied)) = (&spend.tie, &tied) {
+                let tied = rt
+                    .nullifiers
+                    .suffix_of(&tie_prefix)
+                    .or_else(|| rt.jobs.suffix_of(&tie_prefix));
+                if let (Some(want), Some(tied)) = (&spend.tie, tied) {
                     if tied != want {
-                        return Refused(
+                        return refused_response(
+                            request_id,
                             Refusal::CredentialUsed,
                             format!("credential already used for {tied}: {base}"),
                         );
                     }
                 }
-                if used > 0 {
-                    if let Some(grant) = self.service.settled(cfg, &body, &job) {
-                        return Outcome::Granted(grant);
+                match rt.jobs.lookup(&job_id) {
+                    LookupJob::Active { stage, tx_hash } => {
+                        drop(rt);
+                        return if req.async_submit {
+                            accepted_response(request_id, job_id, stage, tx_hash)
+                        } else {
+                            self.await_job(request_id, &job_id)
+                        };
+                    }
+                    LookupJob::Terminal(TerminalJob::Granted(bytes)) => {
+                        return terminal_response(
+                            request_id,
+                            req.async_submit.then_some(job_id),
+                            TerminalJob::Granted(bytes),
+                        );
+                    }
+                    LookupJob::Terminal(_) | LookupJob::Unknown => {}
+                }
+                (0..spend.uses.max(1)).any(|k| {
+                    let key = use_key(base, k);
+                    rt.nullifiers.is_spent(&key) || rt.jobs.is_reserved(&key)
+                })
+            } else {
+                match rt.jobs.lookup(&job_id) {
+                    LookupJob::Active { stage, tx_hash } => {
+                        drop(rt);
+                        return if req.async_submit {
+                            accepted_response(request_id, job_id, stage, tx_hash)
+                        } else {
+                            self.await_job(request_id, &job_id)
+                        };
+                    }
+                    LookupJob::Terminal(TerminalJob::Granted(bytes)) => {
+                        return terminal_response(
+                            request_id,
+                            req.async_submit.then_some(job_id),
+                            TerminalJob::Granted(bytes),
+                        );
+                    }
+                    LookupJob::Terminal(_) | LookupJob::Unknown => false,
+                }
+            }
+        };
+
+        if need_settled_check {
+            if let Some(grant) = self.service.settled(cfg, &body, &job) {
+                let bytes = self.service.encode_grant(&grant);
+                return terminal_response(
+                    request_id,
+                    req.async_submit.then_some(job_id),
+                    TerminalJob::Granted(bytes),
+                );
+            }
+        }
+
+        let spawn_worker = {
+            let mut rt = lock(&self.runtime);
+            match rt.jobs.lookup(&job_id) {
+                LookupJob::Active { stage, tx_hash } => {
+                    drop(rt);
+                    return if req.async_submit {
+                        accepted_response(request_id, job_id, stage, tx_hash)
+                    } else {
+                        self.await_job(request_id, &job_id)
+                    };
+                }
+                LookupJob::Terminal(TerminalJob::Granted(bytes)) => {
+                    return terminal_response(
+                        request_id,
+                        req.async_submit.then_some(job_id),
+                        TerminalJob::Granted(bytes),
+                    );
+                }
+                LookupJob::Terminal(_) | LookupJob::Unknown => {}
+            }
+
+            let mut reserved: Vec<String> = Vec::new();
+            if let Some((base, spend)) = verified_nullifier {
+                let tie_prefix = format!("{base}{TIE_MARK}");
+                let tied = rt
+                    .nullifiers
+                    .suffix_of(&tie_prefix)
+                    .or_else(|| rt.jobs.suffix_of(&tie_prefix))
+                    .map(str::to_owned);
+                if let (Some(want), Some(tied)) = (&spend.tie, &tied) {
+                    if tied != want {
+                        return refused_response(
+                            request_id,
+                            Refusal::CredentialUsed,
+                            format!("credential already used for {tied}: {base}"),
+                        );
+                    }
+                }
+                let mut free = None;
+                for k in 0..spend.uses.max(1) {
+                    let key = use_key(&base, k);
+                    if !rt.nullifiers.is_spent(&key) && !rt.jobs.is_reserved(&key) {
+                        free = Some(key.into_owned());
+                        break;
                     }
                 }
                 let Some(key) = free else {
-                    return Refused(
+                    return refused_response(
+                        request_id,
                         Refusal::CredentialUsed,
                         format!("credential already used: {base}"),
                     );
                 };
-                let Some(slot) = try_claim_slot(&self.exec_queued, served.max_exec_queue) else {
-                    return Outcome::NotSubmitted(format!(
-                        "allocator busy: execution queue full ({} in flight); try again later",
-                        served.max_exec_queue
-                    ));
-                };
-                _queue_slot = Some(slot);
-                let tie_key = match (spend.tie, tied) {
-                    (Some(want), None) => Some(format!("{tie_prefix}{want}")),
-                    _ => None,
-                };
-                let reserve_err = {
-                    let mut store = lock(&self.nullifiers);
-                    let mut failure = None;
-                    for key in std::iter::once(key).chain(tie_key) {
-                        match store.reserve(&key) {
-                            Ok(true) => reserved.push(key),
-                            Ok(false) => {
-                                failure = Some(Refused(
-                                    Refusal::CredentialUsed,
-                                    format!("credential already used: {base}"),
-                                ));
-                                break;
-                            }
-                            Err(e) => {
-                                failure =
-                                    Some(Refused(Refusal::Store, format!("nullifier store: {e}")));
-                                break;
-                            }
-                        }
-                    }
-                    if failure.is_some() {
-                        for key in &reserved {
-                            let _ = store.release(key);
-                        }
-                    }
-                    failure
-                };
-                if let Some(refusal) = reserve_err {
-                    return refusal;
+                reserved.push(key);
+                if let (Some(want), None) = (spend.tie, tied) {
+                    reserved.push(format!("{tie_prefix}{want}"));
                 }
             }
-        }
 
-        if _queue_slot.is_none() {
-            let Some(slot) = try_claim_slot(&self.exec_queued, served.max_exec_queue) else {
-                return Outcome::NotSubmitted(format!(
-                    "allocator busy: execution queue full ({} in flight); try again later",
-                    served.max_exec_queue
-                ));
-            };
-            _queue_slot = Some(slot);
-        }
-
-        let exec_result = {
-            let _exec = lock(&self.executing);
-            self.service
-                .execute(cfg, &body, &job, served.confirm_budget_s)
-        };
-        match exec_result {
-            Ok(grant) => Outcome::Granted(grant),
-            Err(ExecError::NotSubmitted(why)) => {
-                let store_note = self.release(&reserved);
-                Outcome::NotSubmitted(format!("{why}{store_note}"))
+            if rt.jobs.active_count() >= served.max_exec_queue {
+                return SponsorResponse {
+                    request_id,
+                    status: Status::NotSubmitted,
+                    message: Some(format!(
+                        "allocator busy: execution queue full ({} in flight); try again later",
+                        served.max_exec_queue
+                    )),
+                    code: req.async_submit.then(|| QUEUE_FULL_CODE.to_owned()),
+                    ..Default::default()
+                };
             }
-            Err(ExecError::Unconfirmed(why)) => Outcome::Unconfirmed(why),
+
+            let active = ActiveJob {
+                job_id: job_id.clone(),
+                scope: req.scope,
+                action_kind: req.action_kind,
+                action: req.action,
+                reserved_nullifiers: reserved,
+                stage: JobStage::Queued,
+                tx_hash: None,
+            };
+            if let Err(e) = rt.jobs.insert_queued(active) {
+                return refused_response(request_id, Refusal::Store, format!("job store: {e}"));
+            }
+            rt.queue.push_back(QueuedTask {
+                job_id: job_id.clone(),
+                served,
+                body,
+                job,
+                test_ctx: lp::TestContext::capture(),
+            });
+            if !rt.worker_running {
+                rt.worker_running = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if spawn_worker {
+            Self::spawn_worker(Arc::clone(self));
+        }
+
+        if req.async_submit {
+            accepted_response(request_id, job_id, JobStage::Queued, None)
+        } else {
+            self.await_job(request_id, &job_id)
         }
     }
 }
@@ -679,6 +1183,20 @@ mod tests {
             }
         }
 
+        fn execute_with_progress(
+            &self,
+            cfg: &String,
+            what: &String,
+            job: &String,
+            confirm_budget_s: u64,
+            on_submitted: &mut dyn FnMut(&str),
+        ) -> Result<Value, ExecError> {
+            if let Some(tx) = what.strip_prefix("tx:") {
+                on_submitted(tx);
+            }
+            self.execute(cfg, what, job, confirm_budget_s)
+        }
+
         fn encode_grant(&self, grant: &Value) -> Vec<u8> {
             grant.to_string().into_bytes()
         }
@@ -692,6 +1210,25 @@ mod tests {
             action_kind: Toy::ACTION_KIND.into(),
             action: what.as_bytes().to_vec(),
             scope: None,
+            async_submit: false,
+            query_job_id: None,
+        }
+    }
+
+    fn async_request(id: &str, auth_type: &str, what: &str) -> SponsorRequest {
+        SponsorRequest {
+            async_submit: true,
+            ..request(id, auth_type, what)
+        }
+    }
+
+    fn status_query(id: &str, job_id: &str, what: &str) -> SponsorRequest {
+        SponsorRequest {
+            request_id: id.into(),
+            action_kind: Toy::ACTION_KIND.into(),
+            action: what.as_bytes().to_vec(),
+            query_job_id: Some(job_id.into()),
+            ..Default::default()
         }
     }
 
@@ -729,7 +1266,13 @@ mod tests {
         let p =
             std::env::temp_dir().join(format!("paymaster-engine-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(format!("{}.jobs", p.display()));
         p.to_string_lossy().into_owned()
+    }
+
+    fn cleanup_store(store: &str) {
+        let _ = std::fs::remove_file(store);
+        let _ = std::fs::remove_file(format!("{store}.jobs"));
     }
 
     fn vector_engine(store: &str) -> Arc<Engine<Toy>> {
@@ -858,8 +1401,8 @@ mod tests {
         let args = json!({ "scope": SCOPE }).to_string();
         let wish = spec(&service_data(&[(SCOPE, "")]).unwrap());
 
-        *lock(&e.ads.wanted) = Some(spec("mid"));
-        *lock(&e.ads.placed) = Some(spec("old"));
+        *lock(&e.inner.ads.wanted) = Some(spec("mid"));
+        *lock(&e.inner.ads.placed) = Some(spec("old"));
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let worker_engine = Arc::clone(&e);
@@ -872,7 +1415,7 @@ mod tests {
                 Ok(json!(true))
             }));
             let mut adv = placed(spec("old"), 1);
-            let placed = adv.reconcile(&worker_engine.ads, Toy::CODEC, false, 1);
+            let placed = adv.reconcile(&worker_engine.inner.ads, Toy::CODEC, false, 1);
             (adv, placed)
         });
         entered_rx
@@ -899,10 +1442,10 @@ mod tests {
         assert_eq!(reply["scopes"], json!([SCOPE]));
 
         placed.unwrap();
-        assert_eq!(*lock(&e.ads.placed), Some(spec("mid")));
+        assert_eq!(*lock(&e.inner.ads.placed), Some(spec("mid")));
         scripted_libp2p(|| 1);
-        adv.tick(&e.ads, Toy::CODEC).unwrap();
-        assert_eq!(*lock(&e.ads.placed), Some(wish));
+        adv.tick(&e.inner.ads, Toy::CODEC).unwrap();
+        assert_eq!(*lock(&e.inner.ads.placed), Some(wish));
 
         lp::fake::install(Box::new(|_, m, _| Err(format!("unscripted {m}"))));
         let reply = e.serve(&mut state, &args).unwrap();
@@ -1006,31 +1549,34 @@ mod tests {
             serve(&e, &args).unwrap_err(),
             "mountProtocol: refused in test"
         );
-        let from = |id: &str, auth_type: &str, peer: &str| {
-            let frame = e.handle_request(&request(id, auth_type, "x").encode(), Some(peer));
+        let from = |id: &str, auth_type: &str, peer: &str, what: &str| {
+            let frame = e.handle_request(&request(id, auth_type, what).encode(), Some(peer));
             SponsorResponse::decode(&frame).unwrap()
         };
         assert_eq!(
-            grant(&from("r1", "peer-any", PEER)),
+            grant(&from("r1", "peer-any", PEER, "x1")),
             json!({ "landed": true })
         );
-        assert_eq!(refusal(&from("r2", "peer-any", PEER)).0, "credential_used");
         assert_eq!(
-            grant(&from("r3", "peer-allowlist", PEER)),
+            refusal(&from("r2", "peer-any", PEER, "x2")).0,
+            "credential_used"
+        );
+        assert_eq!(
+            grant(&from("r3", "peer-allowlist", PEER, "x3")),
             json!({ "landed": true })
         );
-        let off_the_list = from("r4", "peer-allowlist", OTHER_PEER);
+        let off_the_list = from("r4", "peer-allowlist", OTHER_PEER, "x4");
         let (code, why) = refusal(&off_the_list);
         assert_eq!(code, "auth_rejected");
         assert!(why.starts_with("peer not allowlisted: "), "{why}");
-        let no_peer = e.handle_request(&request("r5", "peer-any", "x").encode(), None);
+        let no_peer = e.handle_request(&request("r5", "peer-any", "x5").encode(), None);
         let no_peer = SponsorResponse::decode(&no_peer).unwrap();
         let (code, why) = refusal(&no_peer);
         assert_eq!(code, "verifier");
         assert!(why.starts_with("auth vector peer-any: "), "{why}");
         assert_eq!(lp::fake::methods(), ["mountProtocol", "submit", "submit"]);
         lp::fake::clear();
-        let _ = std::fs::remove_file(&store);
+        cleanup_store(&store);
     }
 
     #[test]
@@ -1088,7 +1634,7 @@ mod tests {
             )
         );
         lp::fake::clear();
-        let _ = std::fs::remove_file(&store);
+        cleanup_store(&store);
     }
 
     #[test]
@@ -1122,7 +1668,7 @@ mod tests {
             1
         );
         lp::fake::clear();
-        let _ = std::fs::remove_file(&store);
+        cleanup_store(&store);
     }
 
     #[test]
@@ -1153,9 +1699,9 @@ mod tests {
         let lost = ask(&e, "r3", "t", "lost");
         assert_eq!(lost.status, Status::Unconfirmed, "{lost:?}");
         assert!(spent());
-        assert_eq!(refusal(&ask(&e, "r4", "t", "lost")).0, "credential_used");
+        assert_eq!(refusal(&ask(&e, "r4", "t", "lost2")).0, "credential_used");
         lp::fake::clear();
-        let _ = std::fs::remove_file(&store);
+        cleanup_store(&store);
     }
 
     #[test]
@@ -1228,7 +1774,7 @@ mod tests {
             )
         );
         lp::fake::clear();
-        let _ = std::fs::remove_file(&store);
+        cleanup_store(&store);
     }
 
     #[test]
@@ -1280,7 +1826,7 @@ mod tests {
         let _ = release_tx.send(());
         assert_eq!(grant(&blocker.join().unwrap()), json!({ "landed": "slow" }));
         lp::fake::clear();
-        let _ = std::fs::remove_file(&store);
+        cleanup_store(&store);
     }
 
     #[test]
@@ -1354,6 +1900,163 @@ mod tests {
             json!({ "landed": "second" })
         );
         lp::fake::clear();
-        let _ = std::fs::remove_file(&store);
+        cleanup_store(&store);
+    }
+
+    #[test]
+    fn async_submit_returns_accepted_at_once_and_query_status_tracks_progress_to_grant() {
+        let store = tmp("async-two-phase");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        lp::fake::install_sync(move |_, m, a| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "async1" })),
+            "submit" => {
+                let _ = entered_tx.lock().unwrap().send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                Ok(json!({ "landed": a[0] }))
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        });
+        let e = vector_engine(&store);
+
+        let req = async_request("sub-1", "t", "tx:0xabc123");
+        let expected_job_id = req.job_id();
+        let t0 = Instant::now();
+        let accepted = send(&e, &req);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "async submit blocked for {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(accepted.status, Status::Accepted);
+        assert_eq!(accepted.job_id.as_deref(), Some(expected_job_id.as_str()));
+        assert_eq!(accepted.poll_after_ms, Some(DEFAULT_POLL_AFTER_MS));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker entered execute_with_progress");
+
+        // Idempotent retry of the exact same request while in flight returns Accepted
+        // rather than failing with credential_used.
+        let retry = send(&e, &async_request("sub-retry", "t", "tx:0xabc123"));
+        assert_eq!(retry.status, Status::Accepted);
+        assert_eq!(retry.job_id.as_deref(), Some(expected_job_id.as_str()));
+
+        let mid = send(&e, &status_query("poll-1", &expected_job_id, "tx:0xabc123"));
+        assert_eq!(mid.status, Status::Accepted);
+        assert_eq!(mid.stage.as_deref(), Some("submitted"));
+        assert_eq!(mid.tx_hash.as_deref(), Some("0xabc123"));
+
+        let _ = release_tx.send(());
+        e.wait_idle();
+
+        let done = send(&e, &status_query("poll-2", &expected_job_id, "tx:0xabc123"));
+        assert_eq!(grant(&done), json!({ "landed": "tx:0xabc123" }));
+
+        // Re-submitting after completion is also idempotent for the same job_id.
+        let post_done = send(&e, &async_request("sub-after", "t", "tx:0xabc123"));
+        assert_eq!(grant(&post_done), json!({ "landed": "tx:0xabc123" }));
+
+        // Using the same one-time credential for a DIFFERENT action is refused.
+        let other = send(&e, &async_request("sub-other", "t", "different-action"));
+        assert_eq!(refusal(&other).0, "credential_used");
+
+        lp::fake::clear();
+        cleanup_store(&store);
+    }
+
+    #[test]
+    fn restart_while_queued_recovers_job_without_burning_credential() {
+        let store = tmp("restart-queued");
+        let nul = auth_vector::namespaced_nullifier(SCOPE, "t", "q1");
+        let req = async_request("sub-q", "t", "queued-before-crash");
+        let job_id = req.job_id();
+
+        // Seed a persisted Queued job directly in the journal (simulating a crash right after
+        // Status::Accepted was returned, before the worker committed to NullifierStore).
+        {
+            let mut jobs = JobStore::default();
+            assert!(jobs.open(&store).unwrap().is_empty());
+            jobs.insert_queued(ActiveJob {
+                job_id: job_id.clone(),
+                scope: None,
+                action_kind: Toy::ACTION_KIND.into(),
+                action: req.action.clone(),
+                reserved_nullifiers: vec![nul.clone()],
+                stage: JobStage::Queued,
+                tx_hash: None,
+            })
+            .unwrap();
+        }
+        // NullifierStore itself has NOT burned the credential yet.
+        assert!(!crate::nullifiers::load_nullifiers(&store)
+            .unwrap()
+            .contains(&nul));
+
+        // Fresh Engine comes up on the same path, recovers the Queued job, and executes it.
+        lp::fake::install_sync(|_, m, a| match m {
+            "submit" => Ok(json!({ "recovered": a[0] })),
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        });
+        let restarted = vector_engine(&store);
+        restarted.wait_idle();
+
+        let polled = send(
+            &restarted,
+            &status_query("poll-recovered", &job_id, "queued-before-crash"),
+        );
+        assert_eq!(
+            grant(&polled),
+            json!({ "recovered": "queued-before-crash" })
+        );
+        assert!(crate::nullifiers::load_nullifiers(&store)
+            .unwrap()
+            .contains(&nul));
+
+        lp::fake::clear();
+        cleanup_store(&store);
+    }
+
+    #[test]
+    fn restart_when_queued_scope_is_dropped_releases_reservation_without_burning_credential() {
+        let store = tmp("restart-dropped-scope");
+        let nul = auth_vector::namespaced_nullifier("old-scope", "t", "q2");
+
+        {
+            let mut jobs = JobStore::default();
+            assert!(jobs.open(&store).unwrap().is_empty());
+            jobs.insert_queued(ActiveJob {
+                job_id: "dead-job".into(),
+                scope: Some("old-scope".into()),
+                action_kind: Toy::ACTION_KIND.into(),
+                action: b"orphan".to_vec(),
+                reserved_nullifiers: vec![nul.clone()],
+                stage: JobStage::Queued,
+                tx_hash: None,
+            })
+            .unwrap();
+        }
+
+        lp::fake::install_sync(|_, m, _| match m {
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        });
+        let restarted = vector_engine(&store);
+        restarted.wait_idle();
+
+        assert!(!crate::nullifiers::load_nullifiers(&store)
+            .unwrap()
+            .contains(&nul));
+        assert!(!std::path::Path::new(&format!("{store}.jobs")).exists());
+
+        lp::fake::clear();
+        cleanup_store(&store);
     }
 }

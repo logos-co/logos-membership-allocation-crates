@@ -12,10 +12,10 @@ pub mod client;
 pub mod server;
 
 pub use source::{
-    handle_request, handle_request_among, valid_window, Settlement, SourceError, ZoneProof,
-    ZoneRoot, ZoneRoots, ZoneSource,
+    handle_request, handle_request_among, valid_window, Settlement, SourceError,
+    ZoneHistoricalRoots, ZoneProof, ZoneRoot, ZoneRoots, ZoneSource,
 };
-pub use wire::{Head, Proof, Query, Request, Response, Root, Status};
+pub use wire::{Head, HistoricalRoot, Proof, Query, Request, Response, Root, Status};
 
 /// The libp2p protocol id, and the service id the service advertises under.
 pub const PROTOCOL_ID: &str = "/logos/rln/zone-query/1.0.0";
@@ -31,6 +31,12 @@ pub const ROOTS_WINDOW: u32 = 5;
 
 /// The most roots one answer carries; a larger `window_size` is served as this.
 pub const MAX_WINDOW_SIZE: u32 = 64;
+
+/// The most historical roots one `RootsInRange` answer carries.
+pub const MAX_HISTORY_ROOTS: u32 = 500;
+
+/// The most slashed identity secrets one roots answer carries.
+pub const MAX_SLASHED_SECRETS: usize = 1024;
 
 /// A proof is served only at a root among the newest this many valid roots.
 pub const PROOF_ROOT_WINDOW: u32 = ROOTS_WINDOW;

@@ -10,7 +10,7 @@ use paymaster_lp::{self as lp, b64, b64_decode};
 use serde_json::{json, Value};
 
 use crate::wire::{Query, Request, Response, Status};
-use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
+use crate::{MAX_HISTORY_ROOTS, MAX_SLASHED_SECRETS, PROTOCOL_ID, PROTOCOL_VERSION};
 
 pub use paymaster_client::{Deadline, TIME_UP};
 
@@ -268,11 +268,28 @@ pub fn check(req: &Request, response: &Response) -> Result<(), String> {
     match (&req.query, response.status) {
         (Query::Roots { window_size }, Status::Ok) => check_roots(response, *window_size),
         (Query::MerkleProof { leaf_index }, Status::Ok) => check_proof(response, *leaf_index),
+        (
+            Query::RootsInRange {
+                from_timestamp_ms,
+                to_timestamp_ms,
+                ..
+            },
+            Status::Ok,
+        ) => check_roots_in_range(response, *from_timestamp_ms, *to_timestamp_ms),
         (Query::Roots { .. }, Status::UnknownMembership) => {
             Err("unknown_membership answers a roots query".into())
         }
+        (Query::RootsInRange { .. }, Status::UnknownMembership) => {
+            Err("unknown_membership answers a roots_in_range query".into())
+        }
         (_, status) => {
-            if response.roots.is_empty() && response.proof.is_none() {
+            if response.truncated {
+                Err(format!("a {} answer is marked truncated", status.as_str()))
+            } else if response.roots.is_empty()
+                && response.historical_roots.is_empty()
+                && response.slashed_secrets.is_empty()
+                && response.proof.is_none()
+            {
                 Ok(())
             } else {
                 Err(format!("a {} answer carries a body", status.as_str()))
@@ -281,13 +298,35 @@ pub fn check(req: &Request, response: &Response) -> Result<(), String> {
     }
 }
 
+fn check_slashed_secrets(secrets: &[[u8; 32]]) -> Result<(), String> {
+    if secrets.len() > MAX_SLASHED_SECRETS {
+        return Err(format!(
+            "{} slashed secrets answered, at most {MAX_SLASHED_SECRETS} allowed",
+            secrets.len()
+        ));
+    }
+    for (i, s) in secrets.iter().enumerate() {
+        if *s == [0; 32] {
+            return Err(format!("slashed_secrets[{i}] is zero"));
+        }
+    }
+    Ok(())
+}
+
 fn check_roots(response: &Response, window_size: u32) -> Result<(), String> {
     if response.proof.is_some() {
         return Err("a roots answer carries a proof".into());
     }
+    if !response.historical_roots.is_empty() {
+        return Err("a roots answer carries historical roots".into());
+    }
+    if response.truncated {
+        return Err("a roots answer is marked truncated".into());
+    }
     if response.head.is_none() {
         return Err("an ok answer without the zone's head".into());
     }
+    check_slashed_secrets(&response.slashed_secrets)?;
     let roots = &response.roots;
     if roots.is_empty() {
         return Err("an ok roots answer without a root".into());
@@ -315,8 +354,14 @@ fn check_roots(response: &Response, window_size: u32) -> Result<(), String> {
 }
 
 fn check_proof(response: &Response, leaf_index: u64) -> Result<(), String> {
-    if !response.roots.is_empty() {
+    if !response.roots.is_empty()
+        || !response.historical_roots.is_empty()
+        || !response.slashed_secrets.is_empty()
+    {
         return Err("a proof answer carries roots".into());
+    }
+    if response.truncated {
+        return Err("a proof answer is marked truncated".into());
     }
     if response.head.is_none() {
         return Err("an ok answer without the zone's head".into());
@@ -326,6 +371,62 @@ fn check_proof(response: &Response, leaf_index: u64) -> Result<(), String> {
         .as_ref()
         .ok_or("an ok proof answer without a proof")?
         .check(leaf_index)
+}
+
+fn check_roots_in_range(
+    response: &Response,
+    from_timestamp_ms: u64,
+    to_timestamp_ms: u64,
+) -> Result<(), String> {
+    if response.proof.is_some() {
+        return Err("a roots_in_range answer carries a proof".into());
+    }
+    if !response.roots.is_empty() {
+        return Err("a roots_in_range answer carries live roots".into());
+    }
+    if response.head.is_none() {
+        return Err("an ok answer without the zone's head".into());
+    }
+    check_slashed_secrets(&response.slashed_secrets)?;
+    let roots = &response.historical_roots;
+    if roots.len() > MAX_HISTORY_ROOTS as usize {
+        return Err(format!(
+            "{} historical roots answered, at most {MAX_HISTORY_ROOTS} allowed",
+            roots.len()
+        ));
+    }
+    for (i, r) in roots.iter().enumerate() {
+        if r.root == [0; 32] {
+            return Err(format!("historical_roots[{i}] is zero"));
+        }
+        if r.from_timestamp_ms > r.to_timestamp_ms {
+            return Err(format!(
+                "historical_roots[{i}] has inverted timestamps ({} > {})",
+                r.from_timestamp_ms, r.to_timestamp_ms
+            ));
+        }
+        if r.from_timestamp_ms > to_timestamp_ms {
+            return Err(format!(
+                "historical_roots[{i}] starts after to_timestamp_ms ({} > {to_timestamp_ms})",
+                r.from_timestamp_ms
+            ));
+        }
+        if i > 0 && roots[i - 1].to_lez_block_id <= r.to_lez_block_id {
+            return Err(format!(
+                "historical_roots[{i}] is not in strictly descending block order ({} after {})",
+                r.to_lez_block_id,
+                roots[i - 1].to_lez_block_id
+            ));
+        }
+        // Removals inside [from_timestamp_ms, to_timestamp_ms] are permitted to have earlier
+        // roots after them; removals strictly before from_timestamp_ms must cut off older roots.
+        if r.has_removal && r.from_timestamp_ms < from_timestamp_ms && i + 1 < roots.len() {
+            return Err(format!(
+                "historical roots listed past historical_roots[{i}], which removes a leaf before from_timestamp_ms"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -362,7 +463,7 @@ mod tests {
         Serves(Fake),
         Dial,
         WrongId(Fake),
-        Rogue(Response),
+        Rogue(Box<Response>),
         // Takes the stream and never answers: the request fails when its wait is over.
         Hangs,
     }
@@ -419,7 +520,7 @@ mod tests {
                     }
                     Some((_, Peer::Rogue(r))) => Response {
                         request_id: Request::peek(&frame).1,
-                        ..r.clone()
+                        ..(**r).clone()
                     }
                     .encode(),
                 };
@@ -733,13 +834,19 @@ mod tests {
             request_id: String::new(),
             status: Status::Ok,
             roots: Vec::new(),
+            historical_roots: Vec::new(),
+            truncated: false,
+            slashed_secrets: Vec::new(),
             proof: Some(other_leaf),
             head: Some(head()),
             message: None,
         };
         network(
             &["R", "B"],
-            vec![("R", Peer::Rogue(rogue)), ("B", Peer::Serves(ready_zone()))],
+            vec![
+                ("R", Peer::Rogue(Box::new(rogue))),
+                ("B", Peer::Serves(ready_zone())),
+            ],
         );
         let a = query(
             &node,
@@ -921,6 +1028,9 @@ mod tests {
             request_id: "c".into(),
             status: Status::Ok,
             roots,
+            historical_roots: Vec::new(),
+            truncated: false,
+            slashed_secrets: Vec::new(),
             proof,
             head: Some(head()),
             message: None,
@@ -1046,6 +1156,187 @@ mod tests {
         assert_eq!(
             fits(&proof, ok(vec![], Some(short))).unwrap_err(),
             "19 path index bits, a depth-20 path has 20"
+        );
+
+        let hist_req = req(Query::RootsInRange {
+            from_timestamp_ms: 5_000,
+            to_timestamp_ms: 10_000,
+            leading_window: 5,
+        });
+        let hroot = |n: u8, from_ts: u64, to_ts: u64, has_removal: bool| crate::HistoricalRoot {
+            root: [n; 32],
+            to_lez_block_id: u64::from(n),
+            from_timestamp_ms: from_ts,
+            to_timestamp_ms: to_ts,
+            has_removal,
+            finalized: true,
+        };
+        let hist_ok = |historical_roots: Vec<crate::HistoricalRoot>| Response {
+            historical_roots,
+            ..ok(vec![], None)
+        };
+        // Removal INSIDE [5000, 10000] may have earlier roots after it; removal BEFORE 5000
+        // may be the last root, but may NOT have earlier roots after it.
+        assert_eq!(
+            fits(
+                &hist_req,
+                hist_ok(vec![
+                    hroot(3, 6_000, 10_000, true),
+                    hroot(2, 4_000, 6_000, true),
+                ])
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            fits(
+                &hist_req,
+                hist_ok(vec![
+                    hroot(3, 6_000, 10_000, false),
+                    hroot(2, 4_000, 6_000, true),
+                    hroot(1, 2_000, 4_000, false),
+                ])
+            )
+            .unwrap_err(),
+            "historical roots listed past historical_roots[1], which removes a leaf before from_timestamp_ms"
+        );
+        assert_eq!(
+            fits(&hist_req, hist_ok(vec![hroot(0, 5_000, 6_000, false)])).unwrap_err(),
+            "historical_roots[0] is zero"
+        );
+        assert_eq!(
+            fits(&hist_req, hist_ok(vec![hroot(2, 7_000, 6_000, false)])).unwrap_err(),
+            "historical_roots[0] has inverted timestamps (7000 > 6000)"
+        );
+        assert_eq!(
+            fits(
+                &hist_req,
+                Response {
+                    slashed_secrets: vec![[0x77; 32]],
+                    ..hist_ok(vec![hroot(2, 5_000, 6_000, false)])
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            fits(
+                &hist_req,
+                Response {
+                    slashed_secrets: vec![[0; 32]],
+                    ..hist_ok(vec![hroot(2, 5_000, 6_000, false)])
+                }
+            )
+            .unwrap_err(),
+            "slashed_secrets[0] is zero"
+        );
+        assert_eq!(
+            fits(
+                &hist_req,
+                Response {
+                    slashed_secrets: vec![[0x77; 32]; MAX_SLASHED_SECRETS + 1],
+                    ..hist_ok(vec![hroot(2, 5_000, 6_000, false)])
+                }
+            )
+            .unwrap_err(),
+            format!(
+                "{} slashed secrets answered, at most {MAX_SLASHED_SECRETS} allowed",
+                MAX_SLASHED_SECRETS + 1
+            )
+        );
+        // Out-of-order (oldest-first) and duplicate to_lez_block_id historical roots are rejected.
+        assert_eq!(
+            fits(
+                &hist_req,
+                hist_ok(vec![
+                    hroot(1, 5_000, 6_000, false),
+                    hroot(2, 6_000, 10_000, false),
+                ])
+            )
+            .unwrap_err(),
+            "historical_roots[1] is not in strictly descending block order (2 after 1)"
+        );
+        let mut dup_block = hroot(3, 5_000, 6_000, false);
+        dup_block.to_lez_block_id = 2;
+        assert_eq!(
+            fits(
+                &hist_req,
+                hist_ok(vec![hroot(2, 6_000, 10_000, false), dup_block])
+            )
+            .unwrap_err(),
+            "historical_roots[1] is not in strictly descending block order (2 after 2)"
+        );
+        // Root starting strictly after to_timestamp_ms is rejected; equal to to_timestamp_ms is ok.
+        assert_eq!(
+            fits(&hist_req, hist_ok(vec![hroot(4, 10_001, 12_000, false)])).unwrap_err(),
+            "historical_roots[0] starts after to_timestamp_ms (10001 > 10000)"
+        );
+        assert_eq!(
+            fits(
+                &hist_req,
+                Response {
+                    truncated: true,
+                    ..hist_ok(vec![hroot(4, 10_000, 12_000, false)])
+                }
+            ),
+            Ok(())
+        );
+        // Unexpected truncated=true is rejected on Roots, MerkleProof, and refusal responses.
+        assert_eq!(
+            fits(
+                &roots,
+                Response {
+                    truncated: true,
+                    ..ok(vec![root(2, false)], None)
+                }
+            )
+            .unwrap_err(),
+            "a roots answer is marked truncated"
+        );
+        assert_eq!(
+            fits(
+                &proof,
+                Response {
+                    truncated: true,
+                    ..ok(vec![], Some(path_of_5([8; 32])))
+                }
+            )
+            .unwrap_err(),
+            "a proof answer is marked truncated"
+        );
+        assert_eq!(
+            fits(
+                &roots,
+                Response {
+                    status: Status::NotReady,
+                    truncated: true,
+                    ..ok(vec![], None)
+                }
+            )
+            .unwrap_err(),
+            "a not_ready answer is marked truncated"
+        );
+        assert_eq!(
+            fits(
+                &hist_req,
+                Response {
+                    status: Status::NotReady,
+                    truncated: true,
+                    ..ok(vec![], None)
+                }
+            )
+            .unwrap_err(),
+            "a not_ready answer is marked truncated"
+        );
+        assert_eq!(
+            fits(
+                &proof,
+                Response {
+                    status: Status::UnknownMembership,
+                    truncated: true,
+                    ..ok(vec![], None)
+                }
+            )
+            .unwrap_err(),
+            "a unknown_membership answer is marked truncated"
         );
     }
 }

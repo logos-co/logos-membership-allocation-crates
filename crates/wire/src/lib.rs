@@ -62,6 +62,34 @@ pub fn canonical_account(s: &str) -> Result<String, String> {
     Ok(hex::encode(bytes))
 }
 
+fn valid_caip_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn canonical_registry_account(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    if s.contains(':') {
+        let mut parts = s.split(':');
+        let (Some(namespace), Some(reference), Some(account), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!(
+                "registry account '{s}': malformed CAIP-10 identifier (expected <namespace>:<reference>:<account>)"
+            ));
+        };
+        if !valid_caip_segment(namespace) || !valid_caip_segment(reference) {
+            return Err(format!(
+                "registry account '{s}': invalid CAIP-10 chain id '{namespace}:{reference}'"
+            ));
+        }
+        return canonical_account(account);
+    }
+    canonical_account(s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +140,44 @@ mod tests {
             .unwrap_err()
             .contains("neither 64 hex nor base58"));
         assert!(canonical_account("11").unwrap_err().contains("want 32"));
+    }
+
+    #[test]
+    fn registry_accounts_accept_caip10_and_raw_accounts() {
+        let hex = "ab".repeat(32);
+        let b58 = "CZ8YUVdk7znjrUmnb5n7kgySk9yRAsQDYmyCxzfSky9t";
+
+        assert_eq!(
+            canonical_registry_account(&format!(" logos:testnet:0X{} ", hex.to_uppercase()))
+                .unwrap(),
+            hex
+        );
+        assert_eq!(
+            canonical_registry_account(&format!("logos:local-dev_1.0:{b58}")).unwrap(),
+            hex
+        );
+        assert_eq!(canonical_registry_account(&hex).unwrap(), hex);
+        assert_eq!(canonical_registry_account(b58).unwrap(), hex);
+
+        assert!(canonical_registry_account(&format!(":testnet:{hex}"))
+            .unwrap_err()
+            .contains("invalid CAIP-10 chain id"));
+        assert!(canonical_registry_account(&format!("logos::{hex}"))
+            .unwrap_err()
+            .contains("invalid CAIP-10 chain id"));
+        assert!(canonical_registry_account(&format!("logos:test net:{hex}"))
+            .unwrap_err()
+            .contains("invalid CAIP-10 chain id"));
+        assert!(
+            canonical_registry_account(&format!("logos:testnet:extra:{hex}"))
+                .unwrap_err()
+                .contains("malformed CAIP-10")
+        );
+        assert!(canonical_registry_account(&format!("logos:{hex}"))
+            .unwrap_err()
+            .contains("malformed CAIP-10"));
+        assert!(canonical_registry_account("logos:testnet:not-an-account")
+            .unwrap_err()
+            .contains("neither 64 hex nor base58"));
     }
 }

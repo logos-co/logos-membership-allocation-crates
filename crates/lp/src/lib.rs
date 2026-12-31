@@ -608,7 +608,8 @@ pub mod fake {
         }
 
         pub fn enter(&self) -> TestContextGuard {
-            let prev = FAKE.with(|f| std::mem::replace(&mut *f.borrow_mut(), self.0.as_ref().map(Arc::clone)));
+            let prev = FAKE
+                .with(|f| std::mem::replace(&mut *f.borrow_mut(), self.0.as_ref().map(Arc::clone)));
             TestContextGuard(prev)
         }
     }

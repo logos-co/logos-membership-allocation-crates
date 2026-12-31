@@ -244,7 +244,10 @@ mod tests {
             query_job_id: Some("job-123".into()),
             ..req.clone()
         };
-        assert_eq!(SponsorRequest::decode(&async_req.encode()).unwrap(), async_req);
+        assert_eq!(
+            SponsorRequest::decode(&async_req.encode()).unwrap(),
+            async_req
+        );
         assert_eq!(async_req.job_id(), req.job_id());
         assert_eq!(req.job_id().len(), 64);
         let bare = SponsorRequest {

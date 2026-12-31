@@ -1,20 +1,25 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use auth_vector::{AuthType, Verdict, VerifyRegistry, VerifyRequest, VerifyRequestRef};
+use auth_vector::{
+    AllocationOutcome, AuthType, OutcomeNotificationRef, Verdict, VerifyRegistry, VerifyRequest,
+    VerifyRequestRef,
+};
 use paymaster_lp as lp;
 use paymaster_wire::envelope::{SponsorRequest, SponsorResponse, Status};
 use paymaster_wire::service_data;
 use serde_json::{json, Value};
 
-use crate::advert::{served_pairs, AdBoard, AdSpec, Advertiser};
-use crate::jobs::{ActiveJob, JobStage, JobStore, LookupJob, TerminalJob};
+use crate::advert::{served_pairs_for, AdBoard, AdSpec};
+use crate::jobs::{ActiveJob, JobOutcomeHook, JobStage, JobStore, LookupJob, TerminalJob};
 use crate::live::{advertise_args, go_live, worker_loop, ServeState};
 use crate::lock;
 use crate::nullifiers::NullifierStore;
 
 const AUTH_VERIFY_TIMEOUT_MS: i32 = 30_000;
+const AUTH_OUTCOME_TIMEOUT_MS: i32 = 5_000;
 const MAX_IN_FLIGHT_STREAMS: usize = 32;
 pub const DEFAULT_CONFIRM_BUDGET_S: u64 = 150;
 pub const DEFAULT_MAX_EXEC_QUEUE: usize = 4;
@@ -150,13 +155,31 @@ pub trait Service: Send + Sync + 'static {
         self.execute(cfg, body, job, confirm_budget_s)
     }
     fn encode_grant(&self, grant: &Self::Grant) -> Vec<u8>;
+    fn grant_metadata(&self, _grant: &Self::Grant) -> Option<Value> {
+        None
+    }
+}
+
+struct VerifierEntry {
+    module: Option<String>,
+    config: Option<Value>,
+    notify_outcome: bool,
 }
 
 struct Served<C> {
     service: C,
+    scopes: Vec<String>,
     confirm_budget_s: u64,
     max_exec_queue: usize,
-    auth_verifiers: HashMap<String, (Option<String>, Option<Value>)>,
+    auth_verifiers: HashMap<String, VerifierEntry>,
+}
+
+#[derive(Default)]
+struct Stats {
+    granted: AtomicU64,
+    refused: AtomicU64,
+    not_submitted: AtomicU64,
+    unconfirmed: AtomicU64,
 }
 
 struct QueuedTask<C, B, J> {
@@ -164,6 +187,7 @@ struct QueuedTask<C, B, J> {
     served: Arc<Served<C>>,
     body: B,
     job: J,
+    outcome_hook: Option<JobOutcomeHook>,
     test_ctx: lp::TestContext,
 }
 
@@ -191,11 +215,54 @@ struct Inner<S: Service> {
     served: Mutex<Option<Arc<Served<S::Cfg>>>>,
     runtime: Mutex<Runtime<S::Cfg, S::Body, S::Job>>,
     runtime_cv: Condvar,
+    mounted: AtomicBool,
+    stats: Stats,
     ads: AdBoard,
 }
 
 pub struct Engine<S: Service> {
     inner: Arc<Inner<S>>,
+}
+
+fn notify_outcome(
+    service_name: &str,
+    domain: &str,
+    hook: &JobOutcomeHook,
+    outcome: AllocationOutcome,
+    grant: Option<&Value>,
+    reason: Option<&str>,
+) {
+    let note = OutcomeNotificationRef {
+        outcome,
+        auth_type: &hook.auth_type,
+        domain,
+        scope: &hook.scope,
+        action_hex: &hook.action_hex,
+        nullifier: hook.nullifier.as_deref(),
+        identity: hook.identity.as_deref(),
+        scheme: hook.scheme.as_deref(),
+        grant,
+        reason,
+    };
+    match serde_json::to_string(&note) {
+        Ok(payload) => {
+            if let Err(e) = lp::call_module_json(
+                &hook.module,
+                auth_vector::OUTCOME_METHOD,
+                &json!([payload]),
+                AUTH_OUTCOME_TIMEOUT_MS,
+            ) {
+                eprintln!(
+                    "{service_name}: {} to {} failed: {e}",
+                    auth_vector::OUTCOME_METHOD,
+                    hook.module
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("{service_name}: serialize outcome notification: {e}");
+        }
+    }
 }
 
 fn ask_verifier(module: &str, req: &VerifyRequestRef<'_>) -> Result<Verdict, String> {
@@ -279,6 +346,8 @@ impl<S: Service> Engine<S> {
                 served: Mutex::new(None),
                 runtime: Mutex::default(),
                 runtime_cv: Condvar::new(),
+                mounted: AtomicBool::new(false),
+                stats: Stats::default(),
                 ads: AdBoard::default(),
             }),
         }
@@ -322,24 +391,40 @@ impl<S: Service> Engine<S> {
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| *n >= 1 && *n <= MAX_IN_FLIGHT_STREAMS)
                 .ok_or_else(|| {
-                    format!("maxQueueDepth must be an integer between 1 and {MAX_IN_FLIGHT_STREAMS}")
+                    format!(
+                        "maxQueueDepth must be an integer between 1 and {MAX_IN_FLIGHT_STREAMS}"
+                    )
                 })?,
         };
         let (advertise_wanted, advertise_addrs) = advertise_args(&a)?;
 
-        let mut auth_verifiers: HashMap<String, (Option<String>, Option<Value>)> = HashMap::new();
+        let mut auth_verifiers: HashMap<String, VerifierEntry> = HashMap::new();
         match a.get_mut("authVerifiers").map(Value::take) {
             None | Some(Value::Null) => {}
             Some(Value::Object(map)) => {
                 for (atype, mut v) in map {
                     if !v.is_object() {
                         return Err(format!(
-                            "authVerifiers['{atype}'] must be an object of {{module?, config?}}"
+                            "authVerifiers['{atype}'] must be an object of {{module?, config?, notifyOutcome?}}"
                         ));
                     }
                     let config = v.get_mut("config").map(Value::take);
+                    let notify_outcome = match v.get("notifyOutcome") {
+                        None | Some(Value::Null) => false,
+                        Some(Value::Bool(b)) => *b,
+                        Some(_) => {
+                            return Err(format!(
+                                "authVerifiers['{atype}']: notifyOutcome must be a boolean"
+                            ))
+                        }
+                    };
                     let module = match v.get_mut("module").map(Value::take) {
                         None | Some(Value::Null) => {
+                            if notify_outcome {
+                                return Err(format!(
+                                    "authVerifiers['{atype}']: notifyOutcome requires an external module"
+                                ));
+                            }
                             let (scheme, authoriser) = AuthType::parse(&atype)
                                 .and_then(|t| self.inner.vectors.resolve(&t))
                                 .map_err(|e| {
@@ -362,17 +447,27 @@ impl<S: Service> Engine<S> {
                             ))
                         }
                     };
-                    auth_verifiers.insert(atype, (module, config));
+                    auth_verifiers.insert(
+                        atype,
+                        VerifierEntry {
+                            module,
+                            config,
+                            notify_outcome,
+                        },
+                    );
                 }
             }
             Some(_) => {
-                return Err("authVerifiers must be an object of {type: {module?, config?}}".into())
+                return Err(
+                    "authVerifiers must be an object of {type: {module?, config?, notifyOutcome?}}"
+                        .into(),
+                )
             }
         }
 
         let data = match advertise_wanted {
             Some(false) => None,
-            _ => Some(service_data(&served_pairs(&scopes, &auth_verifiers))?),
+            _ => Some(service_data(&served_pairs_for(&scopes, &auth_verifiers))?),
         };
 
         let nullifiers_path = a
@@ -381,6 +476,7 @@ impl<S: Service> Engine<S> {
             .unwrap_or("");
         let served = Arc::new(Served {
             service: cfg,
+            scopes,
             confirm_budget_s,
             max_exec_queue,
             auth_verifiers,
@@ -408,18 +504,93 @@ impl<S: Service> Engine<S> {
             data,
             addrs: advertise_addrs,
         });
-        if let Some(advertiser) = go_live(
+        let spawn_worker = go_live(
             state,
             &self.inner.ads,
             S::CODEC,
             wanted,
             advertise_wanted,
             &mut reply,
-        )? {
+        );
+        if state.mounted {
+            self.inner.mounted.store(true, Ordering::SeqCst);
+        }
+        if spawn_worker? {
             let inner = Arc::clone(&self.inner);
-            std::thread::spawn(move || Inner::serve_worker_loop(inner, advertiser));
+            std::thread::spawn(move || Inner::serve_worker_loop(inner));
         }
         Ok(reply)
+    }
+
+    pub fn status(&self) -> Value {
+        let served = lock(&self.inner.served).as_ref().map(Arc::clone);
+        let ad = self.inner.ads.status();
+        let in_flight = lock(&self.inner.runtime).jobs.active_count();
+        let (serving, scopes, auth_types, max_queue_depth, confirm_budget_s) = match &served {
+            Some(s) => {
+                let mut types: Vec<&str> = s.auth_verifiers.keys().map(String::as_str).collect();
+                types.sort_unstable();
+                (
+                    true,
+                    s.scopes.clone(),
+                    types,
+                    s.max_exec_queue,
+                    s.confirm_budget_s,
+                )
+            }
+            None => (false, Vec::new(), Vec::new(), 0, 0),
+        };
+        let mut out = json!({
+            "serving": serving,
+            "mounted": self.inner.mounted.load(Ordering::SeqCst),
+            "scopes": scopes,
+            "authTypes": auth_types,
+            "advertised": ad.advertised,
+            "advertisedToPeers": ad.advertised_to_peers,
+            "advertisePending": ad.advertise_pending,
+            "inFlight": in_flight,
+            "maxQueueDepth": max_queue_depth,
+            "confirmBudgetSec": confirm_budget_s,
+            "counts": {
+                "granted": self.inner.stats.granted.load(Ordering::Relaxed),
+                "refused": self.inner.stats.refused.load(Ordering::Relaxed),
+                "notSubmitted": self.inner.stats.not_submitted.load(Ordering::Relaxed),
+                "unconfirmed": self.inner.stats.unconfirmed.load(Ordering::Relaxed),
+            },
+        });
+        if let Some(err) = ad.last_advertise_error {
+            out["advertiseError"] = json!(err);
+        }
+        if let Some(at) = ad.last_advertised_at {
+            out["lastAdvertisedAt"] = json!(at);
+        }
+        if let Some(service_id) = ad.service_id {
+            out["serviceId"] = json!(service_id);
+        }
+        if let Some(service_data) = ad.service_data {
+            out["serviceData"] = json!(service_data);
+        }
+        out
+    }
+
+    pub fn stop(&self) -> Result<Value, String> {
+        let was_serving = lock(&self.inner.served).take().is_some();
+        match self.inner.ads.stop(S::CODEC) {
+            Ok(()) => Ok(json!({
+                "stopped": true,
+                "wasServing": was_serving,
+                "advertised": false,
+            })),
+            Err(e) => {
+                let advertised = lock(&self.inner.ads.placed).is_some();
+                Ok(json!({
+                    "stopped": true,
+                    "wasServing": was_serving,
+                    "advertised": advertised,
+                    "advertiseError": e,
+                }))
+            }
+        }
     }
 
     /// Reconciles active jobs persisted across a restart before `serve` accepts new traffic:
@@ -429,14 +600,19 @@ impl<S: Service> Engine<S> {
     /// - `Submitting` / `Submitted` jobs crashed while an RPC may have been in flight (their
     ///   nullifiers are already in `NullifierStore`); if settled on-chain they become `Granted`,
     ///   otherwise `Unconfirmed` (upgradable via `settled()` on later `QueryStatus` polls).
-    fn recover_jobs(&self, served: &Arc<Served<S::Cfg>>, recovered: Vec<ActiveJob>) -> Result<(), String> {
+    fn recover_jobs(
+        &self,
+        served: &Arc<Served<S::Cfg>>,
+        recovered: Vec<ActiveJob>,
+    ) -> Result<(), String> {
         if recovered.is_empty() {
             return Ok(());
         }
         let test_ctx = lp::TestContext::capture();
         let mut to_enqueue: Vec<(ActiveJob, S::Body, S::Job)> = Vec::new();
-        let mut to_commit_granted: Vec<(ActiveJob, Vec<u8>)> = Vec::new();
-        let mut to_unconfirmed: Vec<(String, String)> = Vec::new();
+        let mut to_commit_granted: Vec<(ActiveJob, Vec<u8>, Option<Value>)> = Vec::new();
+        let mut to_unconfirmed: Vec<(String, String, Option<JobOutcomeHook>)> = Vec::new();
+        let mut to_notify_released: Vec<(JobOutcomeHook, String)> = Vec::new();
 
         for job in recovered {
             if job.action_kind != S::ACTION_KIND {
@@ -459,28 +635,41 @@ impl<S: Service> Engine<S> {
             match (job.stage, parsed) {
                 (JobStage::Queued, Some((body, admitted))) => {
                     if let Some(grant) =
-                        self.inner.service.settled(&served.service, &body, &admitted)
+                        self.inner
+                            .service
+                            .settled(&served.service, &body, &admitted)
                     {
+                        let meta = self.inner.service.grant_metadata(&grant);
                         let bytes = self.inner.service.encode_grant(&grant);
-                        to_commit_granted.push((job, bytes));
+                        to_commit_granted.push((job, bytes, meta));
                     } else {
                         to_enqueue.push((job, body, admitted));
                     }
                 }
                 (JobStage::Queued, None) => {
                     // Scope no longer served; never submitted, so leave NullifierStore untouched.
+                    if let Some(hook) = job.outcome_hook {
+                        to_notify_released.push((
+                            hook,
+                            "allocator restarted and scope is no longer served".to_owned(),
+                        ));
+                    }
                 }
                 (JobStage::Submitting | JobStage::Submitted, Some((body, admitted))) => {
                     if let Some(grant) =
-                        self.inner.service.settled(&served.service, &body, &admitted)
+                        self.inner
+                            .service
+                            .settled(&served.service, &body, &admitted)
                     {
+                        let meta = self.inner.service.grant_metadata(&grant);
                         let bytes = self.inner.service.encode_grant(&grant);
-                        to_commit_granted.push((job, bytes));
+                        to_commit_granted.push((job, bytes, meta));
                     } else {
                         to_unconfirmed.push((
                             job.job_id,
                             "allocator restarted while registration was in flight; it may still land"
                                 .to_owned(),
+                            job.outcome_hook,
                         ));
                     }
                 }
@@ -489,31 +678,46 @@ impl<S: Service> Engine<S> {
                         job.job_id,
                         "allocator restarted while registration was in flight; it may still land"
                             .to_owned(),
+                        job.outcome_hook,
                     ));
                 }
             }
         }
 
+        let mut granted_hooks: Vec<(JobOutcomeHook, Option<Value>)> = Vec::new();
+        let mut unconfirmed_hooks: Vec<(JobOutcomeHook, String)> = Vec::new();
         let spawn_worker = {
             let mut rt = lock(&self.inner.runtime);
-            for (job, bytes) in to_commit_granted {
+            for (job, bytes, meta) in to_commit_granted {
                 for key in &job.reserved_nullifiers {
                     let _ = rt.nullifiers.reserve(key);
                 }
-                rt.jobs.record_terminal(job.job_id, TerminalJob::Granted(bytes));
-            }
-            for (job_id, why) in to_unconfirmed {
                 rt.jobs
-                    .record_terminal(job_id, TerminalJob::Unconfirmed(why));
+                    .record_terminal(job.job_id, TerminalJob::Granted(bytes));
+                self.inner.stats.granted.fetch_add(1, Ordering::Relaxed);
+                if let Some(hook) = job.outcome_hook {
+                    granted_hooks.push((hook, meta));
+                }
+            }
+            for (job_id, why, hook) in to_unconfirmed {
+                rt.jobs
+                    .record_terminal(job_id.clone(), TerminalJob::Unconfirmed(why.clone()));
+                self.inner.stats.unconfirmed.fetch_add(1, Ordering::Relaxed);
+                if let Some(hook) = hook {
+                    rt.jobs.record_unconfirmed_hook(job_id, hook.clone());
+                    unconfirmed_hooks.push((hook, why));
+                }
             }
             for (job, body, admitted) in to_enqueue {
                 let job_id = job.job_id.clone();
+                let outcome_hook = job.outcome_hook.clone();
                 rt.jobs.insert_queued(job)?;
                 rt.queue.push_back(QueuedTask {
                     job_id,
                     served: Arc::clone(served),
                     body,
                     job: admitted,
+                    outcome_hook,
                     test_ctx: test_ctx.clone(),
                 });
             }
@@ -525,6 +729,36 @@ impl<S: Service> Engine<S> {
                 false
             }
         };
+        for (hook, meta) in &granted_hooks {
+            notify_outcome(
+                S::NAME,
+                S::DOMAIN,
+                hook,
+                AllocationOutcome::Granted,
+                meta.as_ref(),
+                None,
+            );
+        }
+        for (hook, why) in &unconfirmed_hooks {
+            notify_outcome(
+                S::NAME,
+                S::DOMAIN,
+                hook,
+                AllocationOutcome::Unconfirmed,
+                None,
+                Some(why),
+            );
+        }
+        for (hook, why) in &to_notify_released {
+            notify_outcome(
+                S::NAME,
+                S::DOMAIN,
+                hook,
+                AllocationOutcome::Released,
+                None,
+                Some(why),
+            );
+        }
         if spawn_worker {
             Inner::spawn_worker(Arc::clone(&self.inner));
         }
@@ -534,32 +768,33 @@ impl<S: Service> Engine<S> {
     pub fn handle_request(&self, buf: &[u8], peer_id: Option<&str>) -> Vec<u8> {
         let resp = match SponsorRequest::decode(buf) {
             Ok(req) => self.inner.dispatch(req, peer_id),
-            Err(e) => refused_response(String::new(), Refusal::Decode, format!("decode error: {e}")),
+            Err(e) => {
+                self.inner
+                    .refused(String::new(), Refusal::Decode, format!("decode error: {e}"))
+            }
         };
         resp.encode()
     }
 }
 
 impl<S: Service> Inner<S> {
-    fn serve_worker_loop(self: Arc<Self>, advertiser: Advertiser) {
+    fn refused(&self, request_id: String, code: Refusal, message: String) -> SponsorResponse {
+        self.stats.refused.fetch_add(1, Ordering::Relaxed);
+        refused_response(request_id, code, message)
+    }
+
+    fn serve_worker_loop(self: Arc<Self>) {
         let inner = Arc::clone(&self);
         let handler: crate::live::Handler = Arc::new(move |req, peer_id| {
             let resp = match SponsorRequest::decode(req) {
                 Ok(parsed) => inner.dispatch(parsed, peer_id),
                 Err(e) => {
-                    refused_response(String::new(), Refusal::Decode, format!("decode error: {e}"))
+                    inner.refused(String::new(), Refusal::Decode, format!("decode error: {e}"))
                 }
             };
             resp.encode()
         });
-        worker_loop(
-            S::NAME,
-            S::CODEC,
-            S::MAX_REQUEST_BYTES,
-            &self.ads,
-            advertiser,
-            &handler,
-        );
+        worker_loop(S::NAME, S::CODEC, S::MAX_REQUEST_BYTES, &self.ads, &handler);
     }
 
     fn spawn_worker(inner: Arc<Self>) {
@@ -575,49 +810,62 @@ impl<S: Service> Inner<S> {
 
     fn run_worker(inner: &Arc<Self>) {
         loop {
-            let task = {
+            let prep = {
                 let mut rt = lock(&inner.runtime);
                 let Some(task) = rt.queue.pop_front() else {
                     rt.worker_running = false;
                     inner.runtime_cv.notify_all();
                     return;
                 };
-                let keys = match rt.jobs.mark_submitting(&task.job_id) {
-                    Ok(Some(keys)) => keys,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        rt.jobs.finish(
-                            &task.job_id,
-                            TerminalJob::NotSubmitted(format!("job store: {e}")),
-                        );
-                        inner.runtime_cv.notify_all();
-                        continue;
-                    }
-                };
-                let mut committed: Vec<String> = Vec::new();
-                let mut store_err = None;
-                for key in keys {
-                    match rt.nullifiers.reserve(&key) {
-                        Ok(true) => committed.push(key),
-                        Ok(false) => {}
-                        Err(e) => {
-                            store_err = Some(e);
-                            break;
+                match rt.jobs.mark_submitting(&task.job_id) {
+                    Ok(Some(keys)) => {
+                        let mut committed: Vec<String> = Vec::new();
+                        let mut store_err = None;
+                        for key in keys {
+                            match rt.nullifiers.reserve(&key) {
+                                Ok(true) => committed.push(key),
+                                Ok(false) => {}
+                                Err(e) => {
+                                    store_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(e) = store_err {
+                            for key in &committed {
+                                let _ = rt.nullifiers.release(key);
+                            }
+                            Err((task, format!("nullifier store: {e}")))
+                        } else {
+                            Ok(Some(task))
                         }
                     }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err((task, format!("job store: {e}"))),
                 }
-                if let Some(e) = store_err {
-                    for key in &committed {
-                        let _ = rt.nullifiers.release(key);
+            };
+
+            let task = match prep {
+                Ok(Some(task)) => task,
+                Ok(None) => continue,
+                Err((task, msg)) => {
+                    let _test_guard = task.test_ctx.enter();
+                    if let Some(hook) = &task.outcome_hook {
+                        notify_outcome(
+                            S::NAME,
+                            S::DOMAIN,
+                            hook,
+                            AllocationOutcome::Released,
+                            None,
+                            Some(&msg),
+                        );
                     }
-                    rt.jobs.finish(
-                        &task.job_id,
-                        TerminalJob::NotSubmitted(format!("nullifier store: {e}")),
-                    );
+                    let mut rt = lock(&inner.runtime);
+                    rt.jobs.finish(&task.job_id, TerminalJob::NotSubmitted(msg));
+                    inner.stats.not_submitted.fetch_add(1, Ordering::Relaxed);
                     inner.runtime_cv.notify_all();
                     continue;
                 }
-                task
             };
 
             let _test_guard = task.test_ctx.enter();
@@ -632,36 +880,74 @@ impl<S: Service> Inner<S> {
                 },
             );
 
-            let mut rt = lock(&inner.runtime);
             match exec_result {
                 Ok(grant) => {
                     let bytes = inner.service.encode_grant(&grant);
-                    rt.jobs.finish(&task.job_id, TerminalJob::Granted(bytes));
-                }
-                Err(ExecError::NotSubmitted(why)) => {
-                    let active = rt
-                        .jobs
-                        .finish(&task.job_id, TerminalJob::NotSubmitted(why.clone()));
-                    let mut note = String::new();
-                    if let Some(active) = active {
-                        for key in &active.reserved_nullifiers {
-                            if let Err(e) = rt.nullifiers.release(key) {
-                                note = format!("; nullifier store: {e}");
-                            }
-                        }
-                    }
-                    if !note.is_empty() {
-                        rt.jobs.record_terminal(
-                            task.job_id,
-                            TerminalJob::NotSubmitted(format!("{why}{note}")),
+                    if let Some(hook) = &task.outcome_hook {
+                        let meta = inner.service.grant_metadata(&grant);
+                        notify_outcome(
+                            S::NAME,
+                            S::DOMAIN,
+                            hook,
+                            AllocationOutcome::Granted,
+                            meta.as_ref(),
+                            None,
                         );
                     }
+                    let mut rt = lock(&inner.runtime);
+                    rt.jobs.finish(&task.job_id, TerminalJob::Granted(bytes));
+                    inner.stats.granted.fetch_add(1, Ordering::Relaxed);
+                    inner.runtime_cv.notify_all();
+                }
+                Err(ExecError::NotSubmitted(why)) => {
+                    let note = {
+                        let mut rt = lock(&inner.runtime);
+                        rt.jobs
+                            .active_reserved_nullifiers(&task.job_id)
+                            .into_iter()
+                            .fold(String::new(), |mut acc, key| {
+                                if let Err(e) = rt.nullifiers.release(&key) {
+                                    acc = format!("; nullifier store: {e}");
+                                }
+                                acc
+                            })
+                    };
+                    let msg = format!("{why}{note}");
+                    if let Some(hook) = &task.outcome_hook {
+                        notify_outcome(
+                            S::NAME,
+                            S::DOMAIN,
+                            hook,
+                            AllocationOutcome::Released,
+                            None,
+                            Some(&msg),
+                        );
+                    }
+                    let mut rt = lock(&inner.runtime);
+                    rt.jobs.finish(&task.job_id, TerminalJob::NotSubmitted(msg));
+                    inner.stats.not_submitted.fetch_add(1, Ordering::Relaxed);
+                    inner.runtime_cv.notify_all();
                 }
                 Err(ExecError::Unconfirmed(why)) => {
+                    if let Some(hook) = &task.outcome_hook {
+                        notify_outcome(
+                            S::NAME,
+                            S::DOMAIN,
+                            hook,
+                            AllocationOutcome::Unconfirmed,
+                            None,
+                            Some(&why),
+                        );
+                    }
+                    let mut rt = lock(&inner.runtime);
                     rt.jobs.finish(&task.job_id, TerminalJob::Unconfirmed(why));
+                    if let Some(hook) = task.outcome_hook {
+                        rt.jobs.record_unconfirmed_hook(task.job_id, hook);
+                    }
+                    inner.stats.unconfirmed.fetch_add(1, Ordering::Relaxed);
+                    inner.runtime_cv.notify_all();
                 }
             }
-            inner.runtime_cv.notify_all();
         }
     }
 
@@ -672,12 +958,12 @@ impl<S: Service> Inner<S> {
         self.handle_submit(req, peer_id)
     }
 
-    fn settled_bytes_for(
+    fn settled_grant_for(
         &self,
         served: &Served<S::Cfg>,
         scope: Option<&str>,
         action: &[u8],
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, Option<Value>)> {
         if action.is_empty() {
             return None;
         }
@@ -685,63 +971,75 @@ impl<S: Service> Inner<S> {
         self.service.precheck(&body).ok()?;
         let job = self.service.admit(&served.service, scope, &body).ok()?;
         let grant = self.service.settled(&served.service, &body, &job)?;
-        Some(self.service.encode_grant(&grant))
+        let meta = self.service.grant_metadata(&grant);
+        Some((self.service.encode_grant(&grant), meta))
     }
 
-    fn handle_query_status(
-        &self,
-        req: SponsorRequest,
-        query_job_id: &str,
-    ) -> SponsorResponse {
+    fn handle_query_status(&self, req: SponsorRequest, query_job_id: &str) -> SponsorResponse {
         let request_id = req.request_id;
         if req.action_kind != S::ACTION_KIND {
-            return refused_response(
+            return self.refused(
                 request_id,
                 Refusal::ScopeNotServed,
                 format!("action kind not served: {}", req.action_kind),
             );
         }
-        let Some(served) = lock(&self.served).as_ref().map(Arc::clone) else {
-            return refused_response(
-                request_id,
-                Refusal::Unconfigured,
-                "service not configured".to_owned(),
-            );
-        };
         let trimmed = query_job_id.trim();
         if trimmed.is_empty() {
-            return refused_response(
+            return self.refused(
                 request_id,
                 Refusal::Invalid,
                 "query_job_id must not be empty".to_owned(),
             );
         }
 
+        let served = lock(&self.served).as_ref().map(Arc::clone);
         let current = lock(&self.runtime).jobs.lookup(trimmed);
         match current {
             LookupJob::Active { stage, tx_hash } => {
                 accepted_response(request_id, trimmed.to_owned(), stage, tx_hash)
             }
-            LookupJob::Terminal(TerminalJob::Granted(bytes)) => {
-                terminal_response(request_id, Some(trimmed.to_owned()), TerminalJob::Granted(bytes))
-            }
+            LookupJob::Terminal(TerminalJob::Granted(bytes)) => terminal_response(
+                request_id,
+                Some(trimmed.to_owned()),
+                TerminalJob::Granted(bytes),
+            ),
             LookupJob::Terminal(TerminalJob::NotSubmitted(why)) => terminal_response(
                 request_id,
                 Some(trimmed.to_owned()),
                 TerminalJob::NotSubmitted(why),
             ),
             LookupJob::Terminal(TerminalJob::Unconfirmed(why)) => {
-                if let Some(bytes) =
-                    self.settled_bytes_for(&served, req.scope.as_deref(), &req.action)
-                {
-                    lock(&self.runtime)
-                        .jobs
-                        .record_terminal(trimmed.to_owned(), TerminalJob::Granted(bytes.clone()));
-                    return terminal_response(
-                        request_id,
-                        Some(trimmed.to_owned()),
-                        TerminalJob::Granted(bytes),
-                    );
+                if let Some(served) = &served {
+                    if let Some((bytes, meta)) =
+                        self.settled_grant_for(served, req.scope.as_deref(), &req.action)
+                    {
+                        let hook = {
+                            let mut rt = lock(&self.runtime);
+                            let hook = rt.jobs.take_unconfirmed_hook(trimmed);
+                            rt.jobs.record_terminal(
+                                trimmed.to_owned(),
+                                TerminalJob::Granted(bytes.clone()),
+                            );
+                            self.stats.granted.fetch_add(1, Ordering::Relaxed);
+                            hook
+                        };
+                        if let Some(hook) = hook {
+                            notify_outcome(
+                                S::NAME,
+                                S::DOMAIN,
+                                &hook,
+                                AllocationOutcome::Granted,
+                                meta.as_ref(),
+                                None,
+                            );
+                        }
+                        return terminal_response(
+                            request_id,
+                            Some(trimmed.to_owned()),
+                            TerminalJob::Granted(bytes),
+                        );
+                    }
                 }
                 terminal_response(
                     request_id,
@@ -750,8 +1048,15 @@ impl<S: Service> Inner<S> {
                 )
             }
             LookupJob::Unknown => {
-                if let Some(bytes) =
-                    self.settled_bytes_for(&served, req.scope.as_deref(), &req.action)
+                let Some(served) = &served else {
+                    return self.refused(
+                        request_id,
+                        Refusal::Unconfigured,
+                        "service not configured".to_owned(),
+                    );
+                };
+                if let Some((bytes, _)) =
+                    self.settled_grant_for(served, req.scope.as_deref(), &req.action)
                 {
                     lock(&self.runtime)
                         .jobs
@@ -796,9 +1101,13 @@ impl<S: Service> Inner<S> {
         }
     }
 
-    fn handle_submit(self: &Arc<Self>, req: SponsorRequest, peer_id: Option<&str>) -> SponsorResponse {
+    fn handle_submit(
+        self: &Arc<Self>,
+        req: SponsorRequest,
+        peer_id: Option<&str>,
+    ) -> SponsorResponse {
         if req.action_kind != S::ACTION_KIND {
-            return refused_response(
+            return self.refused(
                 req.request_id,
                 Refusal::ScopeNotServed,
                 format!("action kind not served: {}", req.action_kind),
@@ -806,14 +1115,14 @@ impl<S: Service> Inner<S> {
         }
         let body = match self.service.parse(&req.action) {
             Ok(b) => b,
-            Err(why) => return refused_response(req.request_id, Refusal::Invalid, why),
+            Err(why) => return self.refused(req.request_id, Refusal::Invalid, why),
         };
         if let Err(why) = self.service.precheck(&body) {
-            return refused_response(req.request_id, Refusal::Invalid, why);
+            return self.refused(req.request_id, Refusal::Invalid, why);
         }
 
         let Some(served) = lock(&self.served).as_ref().map(Arc::clone) else {
-            return refused_response(
+            return self.refused(
                 req.request_id,
                 Refusal::Unconfigured,
                 "service not configured".to_owned(),
@@ -823,28 +1132,28 @@ impl<S: Service> Inner<S> {
 
         let job = match self.service.admit(cfg, req.scope.as_deref(), &body) {
             Ok(j) => j,
-            Err(d) => return refused_response(req.request_id, d.code, d.message),
+            Err(d) => return self.refused(req.request_id, d.code, d.message),
         };
 
         let auth_type = String::from_utf8_lossy(&req.authentication_type);
         let mut verified_nullifier: Option<(String, Spend)> = None;
+        let mut outcome_hook: Option<JobOutcomeHook> = None;
 
         if !served.auth_verifiers.is_empty() {
-            let Some((module, verifier_config)) = served.auth_verifiers.get(auth_type.as_ref())
-            else {
-                return refused_response(
+            let Some(entry) = served.auth_verifiers.get(auth_type.as_ref()) else {
+                return self.refused(
                     req.request_id,
                     Refusal::AuthTypeNotServed,
                     format!("unsupported authentication_type: '{auth_type}'"),
                 );
             };
-            let verifier = || match module {
+            let verifier = || match &entry.module {
                 Some(module) => format!("auth verifier {module}"),
                 None => format!("auth vector {auth_type}"),
             };
             let payload_hex = hex::encode(&req.authentication_payload);
             let action_hex = hex::encode(req.action_digest());
-            let verdict = match module {
+            let verdict = match &entry.module {
                 Some(module) => ask_verifier(
                     module,
                     &VerifyRequestRef {
@@ -852,7 +1161,7 @@ impl<S: Service> Inner<S> {
                         payload_hex: &payload_hex,
                         domain: S::DOMAIN,
                         action_hex: &action_hex,
-                        config: verifier_config.as_ref(),
+                        config: entry.config.as_ref(),
                         peer_id,
                     },
                 ),
@@ -862,8 +1171,8 @@ impl<S: Service> Inner<S> {
                         auth_type: auth_type.to_string(),
                         payload_hex,
                         domain: S::DOMAIN.to_owned(),
-                        action_hex,
-                        config: verifier_config.clone(),
+                        action_hex: action_hex.clone(),
+                        config: entry.config.clone(),
                         peer_id: peer_id.map(str::to_owned),
                     },
                 ),
@@ -871,7 +1180,7 @@ impl<S: Service> Inner<S> {
             let verdict = match verdict {
                 Ok(v) => v,
                 Err(e) => {
-                    return refused_response(
+                    return self.refused(
                         req.request_id,
                         Refusal::Verifier,
                         format!("{}: {e}", verifier()),
@@ -882,25 +1191,59 @@ impl<S: Service> Inner<S> {
                 let reason = verdict
                     .reason
                     .unwrap_or_else(|| "verifier rejected the request".to_owned());
-                return refused_response(req.request_id, Refusal::AuthRejected, reason);
+                return self.refused(req.request_id, Refusal::AuthRejected, reason);
             }
-            if let Some(nul) = verdict.nullifier {
-                let nul = nul.trim().to_lowercase();
-                if nul.is_empty()
-                    || nul.chars().any(|c| {
-                        c.is_whitespace() || c.is_control() || c == USE_MARK || c == TIE_MARK
-                    })
-                {
-                    return refused_response(
-                        req.request_id,
-                        Refusal::Verifier,
-                        format!("{}: malformed nullifier", verifier()),
-                    );
+            if verdict.max_uses == Some(0) {
+                return self.refused(
+                    req.request_id,
+                    Refusal::Verifier,
+                    format!("{}: max_uses must be >= 1", verifier()),
+                );
+            }
+            let validated_nul = match verdict.nullifier {
+                Some(nul) => {
+                    let nul = nul.trim().to_lowercase();
+                    if nul.is_empty()
+                        || nul.chars().any(|c| {
+                            c.is_whitespace() || c.is_control() || c == USE_MARK || c == TIE_MARK
+                        })
+                    {
+                        return self.refused(
+                            req.request_id,
+                            Refusal::Verifier,
+                            format!("{}: malformed nullifier", verifier()),
+                        );
+                    }
+                    Some(nul)
                 }
+                None => None,
+            };
+            if entry.notify_outcome {
+                if let Some(module) = entry.module.as_ref() {
+                    outcome_hook = Some(JobOutcomeHook {
+                        module: module.clone(),
+                        auth_type: auth_type.to_string(),
+                        scope: self.service.scope(&job).to_owned(),
+                        action_hex,
+                        nullifier: validated_nul.clone(),
+                        identity: verdict.identity,
+                        scheme: verdict.scheme,
+                    });
+                }
+            }
+            if let Some(nul) = validated_nul {
                 let base =
                     auth_vector::namespaced_nullifier(self.service.scope(&job), &auth_type, &nul);
                 let spend = self.service.spend(cfg, &body, &job);
-                verified_nullifier = Some((base, spend));
+                let effective_spend = Spend {
+                    uses: verdict.max_uses.unwrap_or_else(|| spend.uses.max(1)),
+                    tie: if verdict.max_uses.is_some_and(|u| u > 1) {
+                        None
+                    } else {
+                        spend.tie
+                    },
+                };
+                verified_nullifier = Some((base, effective_spend));
             }
         }
 
@@ -919,7 +1262,7 @@ impl<S: Service> Inner<S> {
                     .or_else(|| rt.jobs.suffix_of(&tie_prefix));
                 if let (Some(want), Some(tied)) = (&spend.tie, tied) {
                     if tied != want {
-                        return refused_response(
+                        return self.refused(
                             request_id,
                             Refusal::CredentialUsed,
                             format!("credential already used for {tied}: {base}"),
@@ -972,6 +1315,7 @@ impl<S: Service> Inner<S> {
 
         if need_settled_check {
             if let Some(grant) = self.service.settled(cfg, &body, &job) {
+                self.stats.granted.fetch_add(1, Ordering::Relaxed);
                 let bytes = self.service.encode_grant(&grant);
                 return terminal_response(
                     request_id,
@@ -1012,7 +1356,7 @@ impl<S: Service> Inner<S> {
                     .map(str::to_owned);
                 if let (Some(want), Some(tied)) = (&spend.tie, &tied) {
                     if tied != want {
-                        return refused_response(
+                        return self.refused(
                             request_id,
                             Refusal::CredentialUsed,
                             format!("credential already used for {tied}: {base}"),
@@ -1028,7 +1372,7 @@ impl<S: Service> Inner<S> {
                     }
                 }
                 let Some(key) = free else {
-                    return refused_response(
+                    return self.refused(
                         request_id,
                         Refusal::CredentialUsed,
                         format!("credential already used: {base}"),
@@ -1041,13 +1385,26 @@ impl<S: Service> Inner<S> {
             }
 
             if rt.jobs.active_count() >= served.max_exec_queue {
+                let msg = format!(
+                    "allocator busy: execution queue full ({} in flight); try again later",
+                    served.max_exec_queue
+                );
+                self.stats.not_submitted.fetch_add(1, Ordering::Relaxed);
+                drop(rt);
+                if let Some(hook) = &outcome_hook {
+                    notify_outcome(
+                        S::NAME,
+                        S::DOMAIN,
+                        hook,
+                        AllocationOutcome::Released,
+                        None,
+                        Some(&msg),
+                    );
+                }
                 return SponsorResponse {
                     request_id,
                     status: Status::NotSubmitted,
-                    message: Some(format!(
-                        "allocator busy: execution queue full ({} in flight); try again later",
-                        served.max_exec_queue
-                    )),
+                    message: Some(msg),
                     code: req.async_submit.then(|| QUEUE_FULL_CODE.to_owned()),
                     ..Default::default()
                 };
@@ -1061,15 +1418,29 @@ impl<S: Service> Inner<S> {
                 reserved_nullifiers: reserved,
                 stage: JobStage::Queued,
                 tx_hash: None,
+                outcome_hook: outcome_hook.clone(),
             };
             if let Err(e) = rt.jobs.insert_queued(active) {
-                return refused_response(request_id, Refusal::Store, format!("job store: {e}"));
+                let msg = format!("job store: {e}");
+                drop(rt);
+                if let Some(hook) = &outcome_hook {
+                    notify_outcome(
+                        S::NAME,
+                        S::DOMAIN,
+                        hook,
+                        AllocationOutcome::Released,
+                        None,
+                        Some(&msg),
+                    );
+                }
+                return self.refused(request_id, Refusal::Store, msg);
             }
             rt.queue.push_back(QueuedTask {
                 job_id: job_id.clone(),
                 served,
                 body,
                 job,
+                outcome_hook,
                 test_ctx: lp::TestContext::capture(),
             });
             if !rt.worker_running {
@@ -1199,6 +1570,10 @@ mod tests {
 
         fn encode_grant(&self, grant: &Value) -> Vec<u8> {
             grant.to_string().into_bytes()
+        }
+
+        fn grant_metadata(&self, grant: &Value) -> Option<Value> {
+            Some(grant.clone())
         }
     }
 
@@ -1424,7 +1799,7 @@ mod tests {
 
         let mut state = ServeState {
             mounted: true,
-            advertiser: None,
+            started: true,
         };
         lp::fake::install(Box::new(|_, m, _| Err(format!("unscripted {m}"))));
         let t = Instant::now();
@@ -1523,7 +1898,8 @@ mod tests {
             VerifyRegistry::new()
                 .scheme(auth_vectors::scheme::Peer)
                 .authoriser(auth_vectors::authoriser::Any)
-                .authoriser(auth_vectors::authoriser::Allowlist),
+                .authoriser(auth_vectors::authoriser::Allowlist)
+                .authoriser(auth_vectors::authoriser::Voucher),
         ))
     }
 
@@ -1789,7 +2165,10 @@ mod tests {
         let e = vector_engine(&store);
 
         // First spend "aa" so "done-before" can hit settled() while another execute() is blocked.
-        assert_eq!(grant(&ask(&e, "r0", "t", "first")), json!({ "landed": true }));
+        assert_eq!(
+            grant(&ask(&e, "r0", "t", "first")),
+            json!({ "landed": true })
+        );
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -1892,7 +2271,10 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(1));
 
         let _ = release_tx.send(());
-        assert_eq!(grant(&blocker.join().unwrap()), json!({ "landed": "first" }));
+        assert_eq!(
+            grant(&blocker.join().unwrap()),
+            json!({ "landed": "first" })
+        );
 
         // Once the queue drains, "n2" succeeds cleanly because its nullifier was never spent.
         assert_eq!(
@@ -1991,6 +2373,7 @@ mod tests {
                 reserved_nullifiers: vec![nul.clone()],
                 stage: JobStage::Queued,
                 tx_hash: None,
+                outcome_hook: None,
             })
             .unwrap();
         }
@@ -2040,6 +2423,7 @@ mod tests {
                 reserved_nullifiers: vec![nul.clone()],
                 stage: JobStage::Queued,
                 tx_hash: None,
+                outcome_hook: None,
             })
             .unwrap();
         }
@@ -2055,6 +2439,522 @@ mod tests {
             .unwrap()
             .contains(&nul));
         assert!(!std::path::Path::new(&format!("{store}.jobs")).exists());
+
+        lp::fake::clear();
+        cleanup_store(&store);
+    }
+
+    #[test]
+    fn notify_outcome_validates_config_and_delivers_lifecycle_hooks() {
+        let e = peer_engine();
+        let bad_type = serve(
+            &e,
+            &json!({
+                "scope": SCOPE,
+                "advertise": false,
+                "authVerifiers": { "t": { "module": "ver", "notifyOutcome": "yes" } },
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            bad_type.contains("notifyOutcome must be a boolean"),
+            "{bad_type}"
+        );
+
+        let no_mod = serve(
+            &e,
+            &json!({
+                "scope": SCOPE,
+                "advertise": false,
+                "authVerifiers": { "peer-any": { "notifyOutcome": true } },
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            no_mod.contains("notifyOutcome requires an external module"),
+            "{no_mod}"
+        );
+
+        let store = tmp("outcome-hooks");
+        let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev = Arc::clone(&events);
+        lp::fake::install(Box::new(move |target, m, a| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({
+                "ok": true,
+                "nullifier": "n1",
+                "identity": "id-1",
+                "scheme": "invite",
+            })),
+            auth_vector::OUTCOME_METHOD => {
+                let note: Value = serde_json::from_str(a[0].as_str().unwrap()).unwrap();
+                ev.lock().unwrap().push((target.to_owned(), note));
+                Err("hook receiver down".into())
+            }
+            "submit" if a[0] == "fail-not-sub" => Ok(json!({ "error": "nope" })),
+            "submit" if a[0] == "fail-unconf" => Err("tx lost".into()),
+            "submit" => Ok(json!({ "landed": a[0] })),
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+
+        let e = engine();
+        let _ = serve(
+            &e,
+            &json!({
+                "scope": SCOPE,
+                "advertise": false,
+                "consumedNullifiersPath": store,
+                "authVerifiers": {
+                    "t": { "module": "hook_mod", "notifyOutcome": true }
+                },
+            }),
+        );
+
+        // NotSubmitted -> Released hook; hook IPC failure must NOT affect client response.
+        let r1 = ask(&e, "r1", "t", "fail-not-sub");
+        assert_eq!(r1.status, Status::NotSubmitted);
+
+        // Granted -> Granted hook with grant metadata.
+        let r2 = ask(&e, "r2", "t", "ok-item");
+        assert_eq!(grant(&r2), json!({ "landed": "ok-item" }));
+
+        // Cached settled() -> NO outcome hook fired.
+        let r3 = ask(&e, "r3", "t", "done-before");
+        assert_eq!(grant(&r3), json!("settled"));
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert_eq!(recorded[0].0, "hook_mod");
+        assert_eq!(recorded[0].1["outcome"], "released");
+        assert_eq!(recorded[0].1["nullifier"], "n1");
+        assert_eq!(recorded[0].1["identity"], "id-1");
+        assert_eq!(recorded[0].1["scheme"], "invite");
+        assert_eq!(recorded[0].1["scope"], SCOPE);
+        assert_eq!(recorded[0].1["domain"], Toy::DOMAIN);
+        assert_eq!(recorded[0].1["reason"], "nope");
+        assert!(recorded[0].1.get("grant").is_none());
+
+        assert_eq!(recorded[1].0, "hook_mod");
+        assert_eq!(recorded[1].1["outcome"], "granted");
+        assert_eq!(recorded[1].1["grant"], json!({ "landed": "ok-item" }));
+        assert!(recorded[1].1.get("reason").is_none());
+
+        // Unconfirmed -> Unconfirmed hook (fresh nullifier), and later QueryStatus upgrade to
+        // settled() fires Granted once without re-firing on subsequent QueryStatus polls.
+        events.lock().unwrap().clear();
+        let ev2 = Arc::clone(&events);
+        lp::fake::install(Box::new(move |target, m, a| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "n2" })),
+            auth_vector::OUTCOME_METHOD => {
+                let note: Value = serde_json::from_str(a[0].as_str().unwrap()).unwrap();
+                ev2.lock().unwrap().push((target.to_owned(), note));
+                Ok(json!({ "ok": true }))
+            }
+            "submit" => Err("tx lost".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let unconf_req = async_request("r4", "t", "done-before-after-unconf");
+        let unconf_job_id = unconf_req.job_id();
+        let r4 = send(&e, &unconf_req);
+        assert_eq!(r4.status, Status::Accepted);
+        e.wait_idle();
+
+        let polled_unconf = send(
+            &e,
+            &status_query("poll-u1", &unconf_job_id, "done-before-after-unconf"),
+        );
+        assert_eq!(polled_unconf.status, Status::Unconfirmed);
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].1["outcome"], "unconfirmed");
+        assert!(recorded[0].1["reason"]
+            .as_str()
+            .unwrap()
+            .contains("tx lost"));
+
+        // Once settled() recognizes the action ("done-before"), QueryStatus upgrades to Granted
+        // and delivers a single Granted outcome notification.
+        let upgraded = send(&e, &status_query("poll-u2", &unconf_job_id, "done-before"));
+        assert_eq!(grant(&upgraded), json!("settled"));
+        let upgraded_again = send(&e, &status_query("poll-u3", &unconf_job_id, "done-before"));
+        assert_eq!(grant(&upgraded_again), json!("settled"));
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert_eq!(recorded[1].1["outcome"], "granted");
+        assert_eq!(recorded[1].1["grant"], json!("settled"));
+
+        lp::fake::clear();
+        cleanup_store(&store);
+    }
+
+    #[test]
+    fn queue_full_after_verify_notifies_released() {
+        let store = tmp("hook-queue-full");
+        lp::fake::install(Box::new(|_, m, _| match m {
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let e = engine();
+        let _ = serve(
+            &e,
+            &json!({
+                "scope": SCOPE,
+                "advertise": false,
+                "maxQueueDepth": 1,
+                "consumedNullifiersPath": store,
+                "authVerifiers": {
+                    "t": { "module": "hook_mod", "notifyOutcome": true }
+                },
+            }),
+        );
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let blocker_engine = Arc::clone(&e);
+        let blocker = std::thread::spawn(move || {
+            lp::fake::install(Box::new(move |_, m, _| match m {
+                auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "q1" })),
+                auth_vector::OUTCOME_METHOD => Ok(json!({ "ok": true })),
+                "submit" => {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(json!({ "landed": "first" }))
+                }
+                m => Err(format!("unscripted {m}")),
+            }));
+            let resp = ask(&blocker_engine, "r1", "t", "slow");
+            lp::fake::clear();
+            resp
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(e.status()["inFlight"], 1);
+
+        let hook_notes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let hn = Arc::clone(&hook_notes);
+        lp::fake::install(Box::new(move |_, m, a| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "q2" })),
+            auth_vector::OUTCOME_METHOD => {
+                hn.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(a[0].as_str().unwrap()).unwrap());
+                Ok(json!({ "ok": true }))
+            }
+            m => Err(format!("unscripted {m}")),
+        }));
+        let busy = ask(&e, "r2", "t", "burst");
+        assert_eq!(busy.status, Status::NotSubmitted);
+        let notes = hook_notes.lock().unwrap().clone();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["outcome"], "released");
+        assert_eq!(notes[0]["nullifier"], "q2");
+        assert!(notes[0]["reason"].as_str().unwrap().contains("queue full"));
+
+        let _ = release_tx.send(());
+        assert_eq!(
+            grant(&blocker.join().unwrap()),
+            json!({ "landed": "first" })
+        );
+        assert_eq!(e.status()["inFlight"], 0);
+        lp::fake::clear();
+        cleanup_store(&store);
+    }
+
+    #[test]
+    fn verdict_max_uses_supports_multi_claimant_vouchers_and_rejects_zero() {
+        let store = tmp("max-uses");
+        lp::fake::install(Box::new(|_, m, _| match m {
+            auth_vector::VERIFY_METHOD => {
+                Ok(json!({ "ok": true, "nullifier": "v0", "max_uses": 0 }))
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let e = vector_engine(&store);
+        let resp = ask(&e, "r0", "t", "x");
+        let (code, why) = refusal(&resp);
+        assert_eq!(code, "verifier");
+        assert!(why.contains("max_uses must be >= 1"), "{why}");
+
+        // Multi-use voucher (max_uses: 3) allows 3 distinct accounts without single-account tie,
+        // and settled() deduplicates retries without burning another slot.
+        lp::fake::install(Box::new(|_, m, a| match m {
+            auth_vector::VERIFY_METHOD => {
+                Ok(json!({ "ok": true, "nullifier": "v3", "max_uses": 3 }))
+            }
+            "submit" => Ok(json!({ "landed": a[0] })),
+            m => Err(format!("unscripted {m}")),
+        }));
+        assert_eq!(
+            grant(&ask(&e, "r1", "t", "acct:alice/1"))["landed"],
+            "acct:alice/1"
+        );
+        assert_eq!(grant(&ask(&e, "r2", "t", "done-before")), json!("settled"));
+        assert_eq!(
+            grant(&ask(&e, "r3", "t", "acct:bob/1"))["landed"],
+            "acct:bob/1"
+        );
+        assert_eq!(
+            grant(&ask(&e, "r4", "t", "acct:carol/1"))["landed"],
+            "acct:carol/1"
+        );
+        assert_eq!(
+            refusal(&ask(&e, "r5", "t", "acct:dave/1")).0,
+            "credential_used"
+        );
+
+        lp::fake::clear();
+        cleanup_store(&store);
+    }
+
+    #[test]
+    fn status_and_stop_reflect_live_state_and_support_clean_resume() {
+        let e = engine();
+        let initial = e.status();
+        assert_eq!(initial["serving"], false);
+        assert_eq!(initial["mounted"], false);
+        assert_eq!(initial["scopes"], json!([]));
+        assert_eq!(initial["authTypes"], json!([]));
+        assert_eq!(initial["advertised"], false);
+        assert_eq!(initial["advertisePending"], false);
+        assert_eq!(initial["maxQueueDepth"], 0);
+        assert_eq!(initial["confirmBudgetSec"], 0);
+        assert!(initial.get("advertiseError").is_none());
+        assert!(initial.get("lastAdvertisedAt").is_none());
+
+        scripted_libp2p(|| 2);
+        let mut state = ServeState {
+            mounted: true,
+            started: false,
+        };
+        let args = json!({
+            "scope": SCOPE,
+            "confirmBudgetSec": 42,
+            "maxQueueDepth": 3,
+            "authVerifiers": { "b": { "module": "m1" }, "a": { "module": "m2" } },
+        });
+        *lock(&e.inner.ads.wanted) = Some(spec("d1"));
+        let mut reply = json!({});
+        lock(&e.inner.ads.advertiser)
+            .first(&e.inner.ads, Toy::CODEC, &mut reply, None)
+            .unwrap();
+        state.started = true;
+        e.inner.mounted.store(true, Ordering::SeqCst);
+        let _ = e.serve(&mut state, &args.to_string()).unwrap();
+
+        let st = e.status();
+        assert_eq!(st["serving"], true);
+        assert_eq!(st["mounted"], true);
+        assert_eq!(st["scopes"], json!([SCOPE]));
+        assert_eq!(st["authTypes"], json!(["a", "b"]));
+        assert_eq!(st["advertised"], true);
+        assert_eq!(st["advertisedToPeers"], 2);
+        assert_eq!(st["advertisePending"], true);
+        assert_eq!(st["maxQueueDepth"], 3);
+        assert_eq!(st["confirmBudgetSec"], 42);
+        assert_eq!(st["lastAdvertisedAt"], json!(lp::fake::START_S));
+
+        lp::fake::install(Box::new(|_, m, _| match m {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true })),
+            "submit" => Ok(json!({ "ok": true })),
+            "discoStopAdvertising" => Ok(json!(true)),
+            m => Err(format!("unscripted {m}")),
+        }));
+        assert_eq!(grant(&ask(&e, "r1", "a", "x")), json!({ "ok": true }));
+        assert_eq!(
+            refusal(&ask(&e, "r2", "unknown", "x")).0,
+            "auth_type_not_served"
+        );
+        let st = e.status();
+        assert_eq!(st["counts"]["granted"], 1);
+        assert_eq!(st["counts"]["refused"], 1);
+        assert_eq!(st["counts"]["notSubmitted"], 0);
+        assert_eq!(st["counts"]["unconfirmed"], 0);
+
+        let stop_reply = e.stop().unwrap();
+        assert_eq!(
+            stop_reply,
+            json!({ "stopped": true, "wasServing": true, "advertised": false })
+        );
+        assert!(lp::fake::methods().contains(&"discoStopAdvertising".to_string()));
+        assert_eq!(refusal(&ask(&e, "r3", "a", "x")).0, "unconfigured");
+        let after_stop = e.status();
+        assert_eq!(after_stop["serving"], false);
+        assert_eq!(after_stop["mounted"], true);
+        assert_eq!(after_stop["advertised"], false);
+        assert_eq!(after_stop["advertisePending"], false);
+        assert_eq!(after_stop["counts"]["refused"], 2);
+
+        lp::fake::install(Box::new(|_, m, _| Err(format!("unscripted {m}"))));
+        let resume = e.serve(&mut state, &args.to_string()).unwrap();
+        assert_eq!(resume["mounted"], true);
+        assert_eq!(resume["advertisePending"], true);
+        assert!(
+            lp::fake::calls().is_empty(),
+            "must not re-call mountProtocol"
+        );
+        assert_eq!(e.status()["serving"], true);
+
+        lp::fake::install(Box::new(|_, m, _| match m {
+            "connectedPeers" => Ok(json!(["P0"])),
+            "discoStartAdvertising" => Ok(json!(true)),
+            "discoStopAdvertising" => Err("libp2p unavailable".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        lock(&e.inner.ads.advertiser)
+            .tick(&e.inner.ads, Toy::CODEC)
+            .unwrap();
+        assert_eq!(e.status()["advertised"], true);
+        let stop_err = e.stop().unwrap();
+        assert_eq!(stop_err["stopped"], true);
+        assert_eq!(stop_err["wasServing"], true);
+        assert_eq!(stop_err["advertised"], true);
+        assert!(stop_err["advertiseError"]
+            .as_str()
+            .unwrap()
+            .contains("libp2p unavailable"));
+        assert_eq!(e.status()["serving"], false);
+        assert_eq!(refusal(&ask(&e, "r4", "a", "x")).0, "unconfigured");
+
+        lp::fake::clear();
+    }
+
+    #[test]
+    fn peer_voucher_end_to_end_enforces_max_uses_rollback_settled_and_rejections() {
+        use auth_vectors::authoriser::voucher::{issue_voucher, issuer_pubkey_hex};
+
+        let store = tmp("peer-voucher-e2e");
+        let issuer_sk = [0x77; 32];
+        let other_sk = [0x88; 32];
+        let issuer_pk = issuer_pubkey_hex(&issuer_sk).unwrap();
+        let vid_ok = [0x10; 16];
+        let vid_revoked = [0x20; 16];
+        let vid_expired = [0x30; 16];
+
+        let voucher_ok = issue_voucher(&issuer_sk, "alloc-aud", vid_ok, 0, 2).unwrap();
+        let voucher_revoked = issue_voucher(&issuer_sk, "alloc-aud", vid_revoked, 0, 2).unwrap();
+        let voucher_expired = issue_voucher(&issuer_sk, "alloc-aud", vid_expired, 1, 2).unwrap();
+        let voucher_wrong_aud = issue_voucher(&issuer_sk, "other-aud", vid_ok, 0, 2).unwrap();
+        let voucher_wrong_issuer = issue_voucher(&other_sk, "alloc-aud", vid_ok, 0, 2).unwrap();
+        let mut voucher_tampered = voucher_ok.clone();
+        voucher_tampered[92] ^= 0x01;
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        lp::fake::install_sync(move |_, m, a| match m {
+            "mountProtocol" => Err("refused in test".into()),
+            "submit" if a[0] == "acct:alice/slow" => {
+                let _ = entered_tx.lock().unwrap().send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                Ok(json!({ "landed": a[0] }))
+            }
+            "submit" if a[0] == "acct:bob/full" => Ok(json!({ "error": "full" })),
+            "submit" => Ok(json!({ "landed": a[0] })),
+            m => Err(format!("unscripted {m}")),
+        });
+
+        let e = peer_engine();
+        let args = json!({
+            "scope": SCOPE,
+            "advertise": false,
+            "consumedNullifiersPath": store,
+            "authVerifiers": {
+                "peer-voucher": {
+                    "config": {
+                        "issuers": [issuer_pk],
+                        "audience": "alloc-aud",
+                        "revoked": [hex::encode(vid_revoked)],
+                    }
+                }
+            },
+        });
+        assert_eq!(
+            serve(&e, &args).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let send_voucher_req =
+            |id: &str, peer: &str, what: &str, payload: &[u8], is_async: bool| {
+                let mut req = request(id, "peer-voucher", what);
+                req.authentication_payload = payload.to_vec();
+                req.async_submit = is_async;
+                let frame = e.handle_request(&req.encode(), Some(peer));
+                SponsorResponse::decode(&frame).unwrap()
+            };
+        let send_voucher = |id: &str, peer: &str, what: &str, payload: &[u8]| {
+            send_voucher_req(id, peer, what, payload, false)
+        };
+
+        // Concurrent async_submit claims on a 2-use voucher reserve slots 0 and 1 in JobStore
+        // immediately, so a 3rd concurrent claimant is refused with credential_used even before
+        // claimant 1 finishes executing.
+        let sub1 = send_voucher_req("r1", PEER, "acct:alice/slow", &voucher_ok, true);
+        assert_eq!(sub1.status, Status::Accepted);
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let sub2 = send_voucher_req("r2", OTHER_PEER, "acct:bob/full", &voucher_ok, true);
+        assert_eq!(sub2.status, Status::Accepted);
+        assert_eq!(e.status()["inFlight"], 2);
+
+        let sub3 = send_voucher_req("r3", PEER, "acct:carol/early", &voucher_ok, true);
+        assert_eq!(refusal(&sub3).0, "credential_used");
+
+        let _ = release_tx.send(());
+        e.wait_idle();
+
+        let j1 = sub1.job_id.as_deref().unwrap();
+        let j2 = sub2.job_id.as_deref().unwrap();
+        assert_eq!(
+            grant(&send(&e, &status_query("p1", j1, "acct:alice/slow")))["landed"],
+            "acct:alice/slow"
+        );
+        // Claimant 2's NotSubmitted rolled back slot 1 so claimant 2 can now succeed.
+        assert_eq!(
+            send(&e, &status_query("p2", j2, "acct:bob/full")).status,
+            Status::NotSubmitted
+        );
+
+        // Retry by claimant 1 hits settled() without burning a slot.
+        assert_eq!(
+            grant(&send_voucher("r4", PEER, "done-before", &voucher_ok)),
+            json!("settled")
+        );
+        assert_eq!(
+            grant(&send_voucher("r5", OTHER_PEER, "acct:bob/1", &voucher_ok))["landed"],
+            "acct:bob/1"
+        );
+        // 3rd distinct claimant is refused with credential_used.
+        assert_eq!(
+            refusal(&send_voucher("r6", PEER, "acct:carol/1", &voucher_ok)).0,
+            "credential_used"
+        );
+
+        // Expired, revoked, wrong audience, wrong issuer, and tampered bytes are all rejected.
+        assert_eq!(
+            refusal(&send_voucher("r7", PEER, "x", &voucher_expired)),
+            ("auth_rejected", "voucher has expired")
+        );
+        assert_eq!(
+            refusal(&send_voucher("r8", PEER, "x", &voucher_revoked)),
+            ("auth_rejected", "voucher has been revoked")
+        );
+        assert_eq!(
+            refusal(&send_voucher("r9", PEER, "x", &voucher_wrong_aud)),
+            ("auth_rejected", "voucher signature invalid")
+        );
+        assert_eq!(
+            refusal(&send_voucher("r10", PEER, "x", &voucher_wrong_issuer)),
+            ("auth_rejected", "voucher signature invalid")
+        );
+        assert_eq!(
+            refusal(&send_voucher("r11", PEER, "x", &voucher_tampered)),
+            ("auth_rejected", "voucher signature invalid")
+        );
 
         lp::fake::clear();
         cleanup_store(&store);

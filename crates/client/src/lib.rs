@@ -1017,30 +1017,28 @@ pub fn submit<A: ClientAction>(
         route,
         async_req.scope.as_deref(),
         &auth_type,
-        |peer_id, addrs, discovered| {
-            match ask_once(
-                action,
-                peer_id,
-                addrs,
-                &async_req,
-                &request_b64,
-                &fallback_job_id,
-                SUBMIT_TIMING,
-            )? {
-                RawOutcome::Granted(mut out) => {
-                    out["discovered"] = json!(discovered);
-                    Ok(Submission::Granted(out))
-                }
-                RawOutcome::Accepted(pending) => Ok(Submission::Accepted(AcceptedJob {
-                    job_id: pending.job_id,
-                    peer_id: peer_id.to_owned(),
-                    addrs: addrs.to_vec(),
-                    discovered,
-                    poll_after_ms: pending.poll_after_ms,
-                    stage: pending.stage,
-                    tx_hash: pending.tx_hash,
-                })),
+        |peer_id, addrs, discovered| match ask_once(
+            action,
+            peer_id,
+            addrs,
+            &async_req,
+            &request_b64,
+            &fallback_job_id,
+            SUBMIT_TIMING,
+        )? {
+            RawOutcome::Granted(mut out) => {
+                out["discovered"] = json!(discovered);
+                Ok(Submission::Granted(out))
             }
+            RawOutcome::Accepted(pending) => Ok(Submission::Accepted(AcceptedJob {
+                job_id: pending.job_id,
+                peer_id: peer_id.to_owned(),
+                addrs: addrs.to_vec(),
+                discovered,
+                poll_after_ms: pending.poll_after_ms,
+                stage: pending.stage,
+                tx_hash: pending.tx_hash,
+            })),
         },
     )
 }
@@ -1907,7 +1905,11 @@ mod tests {
             Answer::Error("protocolRequest: dial failed: Failed to dial: timeout"),
         );
         let f = request(&Toy, &route, &req()).unwrap_err();
-        assert_eq!(f.kind, Kind::NoProvider, "dial timeout never sent the request");
+        assert_eq!(
+            f.kind,
+            Kind::NoProvider,
+            "dial timeout never sent the request"
+        );
         assert_eq!(asked(), 3, "tried A, B, and configured G");
         lp::fake::clear();
     }

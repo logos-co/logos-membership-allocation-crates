@@ -217,10 +217,10 @@ mod tests {
         let r = ask(REGISTRY);
         assert_eq!(r.status, Status::NotReady, "{r:?}");
         assert!(
-            r.message
-                .as_deref()
-                .unwrap()
-                .starts_with(&format!("zone: GET /roots/21?registry={}: ", hex::encode(REGISTRY))),
+            r.message.as_deref().unwrap().starts_with(&format!(
+                "zone: GET /roots/21?registry={}: ",
+                hex::encode(REGISTRY)
+            )),
             "{r:?}"
         );
         assert_eq!(ask([0x11; 32]).status, Status::BadRequest);

@@ -5,8 +5,11 @@ use auth_vector::{
     Binding, Identity, Outcome, ProduceRegistry, ProduceRequestRef, Signer, Verdict,
     VerifyRegistry, VerifyRequestRef,
 };
-use auth_vectors::authoriser::{Allowlist, Any, Attestation, PowClaim};
-use auth_vectors::claimant::{AllowlistClaimant, AnyClaimant, AttestationClaimant, PowClaimant};
+use auth_vectors::authoriser::voucher::{issue_voucher, issuer_pubkey_hex};
+use auth_vectors::authoriser::{Allowlist, Any, Attestation, PowClaim, Voucher};
+use auth_vectors::claimant::{
+    AllowlistClaimant, AnyClaimant, AttestationClaimant, PowClaimant, VoucherClaimant,
+};
 use auth_vectors::scheme::keycard::KeycardIdentity;
 use auth_vectors::scheme::peer::parse_peer_id;
 use auth_vectors::scheme::{Eth, Keycard, Lez, Logos, Peer};
@@ -122,6 +125,7 @@ fn verifiers() -> VerifyRegistry {
         .authoriser(Any)
         .authoriser(Attestation)
         .authoriser(PowClaim)
+        .authoriser(Voucher)
 }
 
 fn producers() -> ProduceRegistry {
@@ -139,6 +143,7 @@ fn producers() -> ProduceRegistry {
         .claimant(PowClaimant {
             node: Some(Box::new(ChainFixture::load())),
         })
+        .claimant(VoucherClaimant)
 }
 
 fn produce_in(auth_type: &str, domain: &str, action_hex: &str, args: &Value) -> Value {
@@ -204,25 +209,30 @@ fn reason_of(v: &Value) -> &str {
         .unwrap_or_else(|| panic!("no reason: {v}"))
 }
 
-const TWELVE: [&str; 12] = [
+const SEVENTEEN: [&str; 17] = [
     "eth-allowlist",
     "eth-any",
+    "eth-voucher",
     "lez-allowlist",
     "lez-any",
+    "lez-voucher",
     "logos-allowlist",
     "logos-any",
     "logos-pow-claim",
+    "logos-voucher",
     "keycard-allowlist",
     "keycard-any",
     "keycard-attestation",
+    "keycard-voucher",
     "peer-allowlist",
     "peer-any",
+    "peer-voucher",
 ];
 
 #[test]
-fn the_registries_compose_exactly_the_twelve_vectors() {
-    assert_eq!(verifiers().auth_types(), TWELVE);
-    assert_eq!(producers().auth_types(), TWELVE);
+fn the_registries_compose_exactly_the_seventeen_vectors() {
+    assert_eq!(verifiers().auth_types(), SEVENTEEN);
+    assert_eq!(producers().auth_types(), SEVENTEEN);
 }
 
 type Case<'a> = (
@@ -230,7 +240,7 @@ type Case<'a> = (
     Value,
     Value,
     Option<&'a str>,
-    Result<&'a str, &'a str>,
+    Result<(&'a str, &'a str, Option<u32>), &'a str>,
 );
 
 #[test]
@@ -238,23 +248,57 @@ fn every_composition_produces_and_verifies() {
     let peer_hex = parse_peer_id(PEER_B58).unwrap();
     let chain_cfg =
         json!({ "node_url": "http://127.0.0.1:1", "audience": "poc", "http_timeout_ms": 300 });
-    let cases: [Case<'_>; 12] = [
+    let issuer_sk = [0x33; 32];
+    let issuer_pk = issuer_pubkey_hex(&issuer_sk).unwrap();
+    let vid = [0xab; 16];
+    let vid_hex = hex::encode(vid);
+    let voucher_hex = hex::encode(issue_voucher(&issuer_sk, "", vid, 0, 2).unwrap());
+    let voucher_args = json!({ "voucher_hex": voucher_hex });
+    let voucher_cfg = json!({ "issuers": [issuer_pk] });
+
+    let cases: [Case<'_>; 17] = [
         (
             "eth-allowlist",
             json!({}),
             json!({ "allowlist": [ADDR42] }),
             None,
-            Ok(ADDR42),
+            Ok((ADDR42, ADDR42, None)),
         ),
-        ("eth-any", json!({}), json!({}), None, Ok(ADDR42)),
+        (
+            "eth-any",
+            json!({}),
+            json!({}),
+            None,
+            Ok((ADDR42, ADDR42, None)),
+        ),
+        (
+            "eth-voucher",
+            voucher_args.clone(),
+            voucher_cfg.clone(),
+            None,
+            Ok((ADDR42, &vid_hex, Some(2))),
+        ),
         (
             "lez-allowlist",
             json!({}),
             json!({ "allowlist": [PK0_ACCT_B58] }),
             None,
-            Ok(PK0_ACCT_HEX),
+            Ok((PK0_ACCT_HEX, PK0_ACCT_HEX, None)),
         ),
-        ("lez-any", json!({}), json!({}), None, Ok(PK0_ACCT_HEX)),
+        (
+            "lez-any",
+            json!({}),
+            json!({}),
+            None,
+            Ok((PK0_ACCT_HEX, PK0_ACCT_HEX, None)),
+        ),
+        (
+            "lez-voucher",
+            voucher_args.clone(),
+            voucher_cfg.clone(),
+            None,
+            Ok((PK0_ACCT_HEX, &vid_hex, Some(2))),
+        ),
         (
             "logos-allowlist",
             json!({}),
@@ -273,6 +317,13 @@ fn every_composition_produces_and_verifies() {
             "logos-pow-claim",
             json!({ "audience": "poc" }),
             chain_cfg,
+            None,
+            Err("zkSign signature invalid"),
+        ),
+        (
+            "logos-voucher",
+            voucher_args.clone(),
+            voucher_cfg.clone(),
             None,
             Err("zkSign signature invalid"),
         ),
@@ -298,22 +349,36 @@ fn every_composition_produces_and_verifies() {
             Err("attestation verification failed"),
         ),
         (
+            "keycard-voucher",
+            voucher_args.clone(),
+            voucher_cfg.clone(),
+            None,
+            Err("attestation verification failed"),
+        ),
+        (
             "peer-allowlist",
             json!({}),
             json!({ "allowlist": [PEER_B58] }),
             Some(PEER_B58),
-            Ok(&peer_hex),
+            Ok((&peer_hex, &peer_hex, None)),
         ),
         (
             "peer-any",
             json!({}),
             json!({}),
             Some(PEER_B58),
-            Ok(&peer_hex),
+            Ok((&peer_hex, &peer_hex, None)),
+        ),
+        (
+            "peer-voucher",
+            voucher_args,
+            voucher_cfg,
+            Some(PEER_B58),
+            Ok((&peer_hex, &vid_hex, Some(2))),
         ),
     ];
     assert!(
-        cases.iter().map(|c| c.0).eq(TWELVE),
+        cases.iter().map(|c| c.0).eq(SEVENTEEN),
         "one case per composition"
     );
     for (auth_type, args, config, peer, want) in &cases {
@@ -322,11 +387,11 @@ fn every_composition_produces_and_verifies() {
         let verdict = parse_verdict(&v).unwrap_or_else(|e| panic!("{auth_type}: {e}"));
         let scheme = AuthType::parse(auth_type).unwrap().scheme;
         match want {
-            Ok(id) => assert_eq!(
-                verdict,
-                Verdict::accept(*id, scheme, Some(id.to_string())),
-                "{auth_type}"
-            ),
+            Ok((id, nul, max_uses)) => {
+                let mut expected = Verdict::accept(*id, scheme, Some(nul.to_string()));
+                expected.max_uses = *max_uses;
+                assert_eq!(verdict, expected, "{auth_type}");
+            }
             Err(prefix) => {
                 assert!(!verdict.ok, "{auth_type}: {v}");
                 assert!(reason_of(&v).contains(prefix), "{auth_type}: {v}");
@@ -698,4 +763,47 @@ fn attestation_trusts_the_ca_that_signed_the_card_key() {
         "{v}"
     );
     assert_eq!(id.canonical(), IDENT_PUB);
+}
+
+#[test]
+fn eth_voucher_round_trips_and_binds_voucher_bytes_into_claimant_signature() {
+    let issuer_sk = [0x55; 32];
+    let issuer_pk = issuer_pubkey_hex(&issuer_sk).unwrap();
+    let vid1 = [0x11; 16];
+    let vid2 = [0x22; 16];
+    let v1 = issue_voucher(&issuer_sk, "rln-v1", vid1, 0, 3).unwrap();
+    let v2 = issue_voucher(&issuer_sk, "rln-v1", vid2, 0, 3).unwrap();
+
+    let payload = produce(
+        "eth-voucher",
+        &json!({ "audience": "rln-v1", "voucher_hex": format!("0x{}", hex::encode(&v1)) }),
+    );
+    let cfg = json!({ "issuers": [issuer_pk], "audience": "rln-v1" });
+    let verdict = verify("eth-voucher", &payload, &cfg);
+    assert_eq!(verdict["ok"], true, "{verdict}");
+    assert_eq!(verdict["identity"], ADDR42);
+    assert_eq!(verdict["nullifier"], hex::encode(vid1));
+    assert_eq!(verdict["max_uses"], 3);
+
+    // Swapping the trailing voucher bytes changes the eth binding digest (different recovered address).
+    let mut swapped = hex::decode(&payload).unwrap();
+    let sig_len = swapped.len() - v1.len();
+    swapped[sig_len..].copy_from_slice(&v2);
+    let swapped_verdict = verify("eth-voucher", &hex::encode(swapped), &cfg);
+    assert_eq!(swapped_verdict["ok"], true, "{swapped_verdict}");
+    assert_ne!(
+        swapped_verdict["identity"], ADDR42,
+        "swapping voucher must change recovered eth address"
+    );
+
+    // Peer-voucher has zero-byte scheme prefix so auth_payload IS the raw voucher hex.
+    let peer_payload = produce(
+        "peer-voucher",
+        &json!({ "audience": "rln-v1", "voucher_hex": hex::encode(&v1) }),
+    );
+    assert_eq!(peer_payload, hex::encode(&v1));
+    let pv = verify_from("peer-voucher", &peer_payload, &cfg, PEER_B58);
+    assert_eq!(pv["ok"], true, "{pv}");
+    assert_eq!(pv["nullifier"], hex::encode(vid1));
+    assert_eq!(pv["max_uses"], 3);
 }

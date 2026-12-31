@@ -787,7 +787,9 @@ pub(crate) mod tests {
             });
         assert_eq!(
             down.roots(5).unwrap_err(),
-            SourceError::NotReady(format!("zone: GET /roots/21?registry={reg}: connection refused"))
+            SourceError::NotReady(format!(
+                "zone: GET /roots/21?registry={reg}: connection refused"
+            ))
         );
         let route_404 =
             HttpZone::with_transport(REGISTRY, |_: &str| -> Result<(u16, Vec<u8>), String> {
@@ -813,7 +815,9 @@ pub(crate) mod tests {
         );
         assert_eq!(
             garbled.merkle_proof(5).unwrap_err(),
-            SourceError::NotReady(format!("zone: GET /merkle_proof/5?registry={reg}: HTTP 500: lock"))
+            SourceError::NotReady(format!(
+                "zone: GET /merkle_proof/5?registry={reg}: HTTP 500: lock"
+            ))
         );
     }
 

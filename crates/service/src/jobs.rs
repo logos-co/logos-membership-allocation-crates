@@ -44,6 +44,17 @@ pub enum TerminalJob {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobOutcomeHook {
+    pub module: String,
+    pub auth_type: String,
+    pub scope: String,
+    pub action_hex: String,
+    pub nullifier: Option<String>,
+    pub identity: Option<String>,
+    pub scheme: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveJob {
     pub job_id: String,
     pub scope: Option<String>,
@@ -52,6 +63,7 @@ pub struct ActiveJob {
     pub reserved_nullifiers: Vec<String>,
     pub stage: JobStage,
     pub tx_hash: Option<String>,
+    pub outcome_hook: Option<JobOutcomeHook>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +82,7 @@ pub struct JobStore {
     active: HashMap<String, ActiveJob>,
     completed_order: VecDeque<String>,
     completed: HashMap<String, TerminalJob>,
+    unconfirmed_hooks: HashMap<String, JobOutcomeHook>,
 }
 
 fn journal_path_for(nullifiers_path: &str) -> Option<String> {
@@ -117,6 +130,13 @@ impl JobStore {
         self.active.len()
     }
 
+    pub fn active_reserved_nullifiers(&self, job_id: &str) -> Vec<String> {
+        self.active
+            .get(job_id)
+            .map(|j| j.reserved_nullifiers.clone())
+            .unwrap_or_default()
+    }
+
     /// True when an active `Queued` job currently reserves `nul` (before it has been committed
     /// to `NullifierStore` on `Submitting`).
     pub fn is_reserved(&self, nul: &str) -> bool {
@@ -138,6 +158,7 @@ impl JobStore {
         job.stage = JobStage::Queued;
         let job_id = job.job_id.clone();
         self.completed.remove(&job_id);
+        self.unconfirmed_hooks.remove(&job_id);
         self.active.insert(job_id.clone(), job);
         if let Err(e) = self.flush() {
             self.active.remove(&job_id);
@@ -184,11 +205,25 @@ impl JobStore {
             if self.completed_order.len() >= MAX_COMPLETED_HISTORY {
                 if let Some(oldest) = self.completed_order.pop_front() {
                     self.completed.remove(&oldest);
+                    self.unconfirmed_hooks.remove(&oldest);
                 }
             }
             self.completed_order.push_back(job_id.clone());
         }
+        if !matches!(outcome, TerminalJob::Unconfirmed(_)) {
+            self.unconfirmed_hooks.remove(&job_id);
+        }
         self.completed.insert(job_id, outcome);
+    }
+
+    pub fn record_unconfirmed_hook(&mut self, job_id: String, hook: JobOutcomeHook) {
+        if self.completed.contains_key(&job_id) {
+            self.unconfirmed_hooks.insert(job_id, hook);
+        }
+    }
+
+    pub fn take_unconfirmed_hook(&mut self, job_id: &str) -> Option<JobOutcomeHook> {
+        self.unconfirmed_hooks.remove(job_id)
     }
 
     pub fn flush(&self) -> Result<(), String> {
@@ -213,7 +248,45 @@ fn encode_job(job: &ActiveJob) -> Value {
     if let Some(tx) = &job.tx_hash {
         v["tx_hash"] = json!(tx);
     }
+    if let Some(hook) = &job.outcome_hook {
+        let mut hv = json!({
+            "module": hook.module,
+            "auth_type": hook.auth_type,
+            "scope": hook.scope,
+            "action_hex": hook.action_hex,
+        });
+        if let Some(nul) = &hook.nullifier {
+            hv["nullifier"] = json!(nul);
+        }
+        if let Some(id) = &hook.identity {
+            hv["identity"] = json!(id);
+        }
+        if let Some(scheme) = &hook.scheme {
+            hv["scheme"] = json!(scheme);
+        }
+        v["outcome_hook"] = hv;
+    }
     v
+}
+
+fn decode_outcome_hook(v: &Value) -> Result<JobOutcomeHook, String> {
+    let str_field = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("job journal outcome_hook missing string '{k}'"))
+    };
+    Ok(JobOutcomeHook {
+        module: str_field("module")?.to_owned(),
+        auth_type: str_field("auth_type")?.to_owned(),
+        scope: str_field("scope")?.to_owned(),
+        action_hex: str_field("action_hex")?.to_owned(),
+        nullifier: v
+            .get("nullifier")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        identity: v.get("identity").and_then(Value::as_str).map(str::to_owned),
+        scheme: v.get("scheme").and_then(Value::as_str).map(str::to_owned),
+    })
 }
 
 fn decode_job(v: &Value) -> Result<ActiveJob, String> {
@@ -243,6 +316,11 @@ fn decode_job(v: &Value) -> Result<ActiveJob, String> {
     };
     let scope = v.get("scope").and_then(Value::as_str).map(str::to_owned);
     let tx_hash = v.get("tx_hash").and_then(Value::as_str).map(str::to_owned);
+    let outcome_hook = match v.get("outcome_hook") {
+        None | Some(Value::Null) => None,
+        Some(hv) if hv.is_object() => Some(decode_outcome_hook(hv)?),
+        Some(_) => return Err("job journal outcome_hook must be an object".into()),
+    };
     Ok(ActiveJob {
         job_id,
         scope,
@@ -251,6 +329,7 @@ fn decode_job(v: &Value) -> Result<ActiveJob, String> {
         reserved_nullifiers,
         stage,
         tx_hash,
+        outcome_hook,
     })
 }
 
@@ -263,8 +342,7 @@ fn load_journal(path: &str) -> Result<Vec<ActiveJob>, String> {
     if contents.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let root: Value =
-        serde_json::from_str(&contents).map_err(|e| format!("parse {path}: {e}"))?;
+    let root: Value = serde_json::from_str(&contents).map_err(|e| format!("parse {path}: {e}"))?;
     let version = root
         .get("version")
         .and_then(Value::as_u64)
@@ -298,7 +376,10 @@ fn write_journal<'a>(path: &str, jobs: impl Iterator<Item = &'a ActiveJob>) -> R
     .to_string();
 
     let tmp_path = format!("{path}{JOURNAL_TMP_SUFFIX}");
-    if let Some(parent) = Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         if !parent.exists() {
             return Err(format!("open {path}: parent directory does not exist"));
         }

@@ -1,9 +1,19 @@
+#[cfg(feature = "verify")]
 pub mod allowlist;
+#[cfg(feature = "verify")]
 pub mod any;
+#[cfg(feature = "verify")]
 pub mod attestation;
+#[cfg(feature = "verify")]
 pub mod pow_claim;
+pub mod voucher;
 
+#[cfg(feature = "verify")]
 pub use allowlist::Allowlist;
+#[cfg(feature = "verify")]
 pub use any::Any;
+#[cfg(feature = "verify")]
 pub use attestation::Attestation;
+#[cfg(feature = "verify")]
 pub use pow_claim::PowClaim;
+pub use voucher::Voucher;

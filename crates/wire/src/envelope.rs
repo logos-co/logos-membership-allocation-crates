@@ -10,6 +10,12 @@ pub struct SponsorRequest {
     pub action_kind: String,
     pub action: Vec<u8>,
     pub scope: Option<String>,
+    /// When true, `Submit` returns `Status::Accepted` immediately after auth and queue
+    /// admission instead of holding the libp2p stream open across on-chain execution.
+    pub async_submit: bool,
+    /// When present, queries the current status of an accepted job rather than submitting
+    /// a new execution; `scope` and `action` may accompany it for on-chain `settled()` fallback.
+    pub query_job_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +24,7 @@ pub enum Status {
     Refused,
     NotSubmitted,
     Unconfirmed,
+    Accepted,
 }
 
 impl Status {
@@ -27,6 +34,7 @@ impl Status {
             Status::Refused => 2,
             Status::NotSubmitted => 3,
             Status::Unconfirmed => 4,
+            Status::Accepted => 5,
         }
     }
 
@@ -36,6 +44,7 @@ impl Status {
             2 => Status::Refused,
             3 => Status::NotSubmitted,
             4 => Status::Unconfirmed,
+            5 => Status::Accepted,
             _ => return None,
         })
     }
@@ -48,6 +57,26 @@ pub struct SponsorResponse {
     pub message: Option<String>,
     pub result: Option<Vec<u8>>,
     pub code: Option<String>,
+    pub job_id: Option<String>,
+    pub poll_after_ms: Option<u64>,
+    pub stage: Option<String>,
+    pub tx_hash: Option<String>,
+}
+
+impl Default for SponsorResponse {
+    fn default() -> Self {
+        Self {
+            request_id: String::new(),
+            status: Status::Refused,
+            message: None,
+            result: None,
+            code: None,
+            job_id: None,
+            poll_after_ms: None,
+            stage: None,
+            tx_hash: None,
+        }
+    }
 }
 
 impl SponsorRequest {
@@ -65,6 +94,11 @@ impl SponsorRequest {
         h.finalize().into()
     }
 
+    /// Deterministic 64-hex job identifier derived from `(scope, action_kind, action)`.
+    pub fn job_id(&self) -> String {
+        hex::encode(self.action_digest())
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         put_len_field(&mut out, 1, self.request_id.as_bytes());
@@ -78,6 +112,12 @@ impl SponsorRequest {
         put_len_field(&mut out, 5, &self.action);
         if let Some(scope) = &self.scope {
             put_len_field(&mut out, 6, scope.as_bytes());
+        }
+        if self.async_submit {
+            put_varint_field(&mut out, 7, 1);
+        }
+        if let Some(job_id) = &self.query_job_id {
+            put_len_field(&mut out, 8, job_id.as_bytes());
         }
         out
     }
@@ -99,6 +139,8 @@ impl SponsorRequest {
             }
             5 => m.action = as_bytes(v),
             6 => m.scope = Some(as_string(v)),
+            7 => m.async_submit = as_u64(v) != 0,
+            8 => m.query_job_id = Some(as_string(v)),
             _ => {}
         })?;
         if !have_id {
@@ -125,6 +167,18 @@ impl SponsorResponse {
         if let Some(c) = &self.code {
             put_len_field(&mut out, 5, c.as_bytes());
         }
+        if let Some(j) = &self.job_id {
+            put_len_field(&mut out, 6, j.as_bytes());
+        }
+        if let Some(ms) = self.poll_after_ms {
+            put_varint_field(&mut out, 7, ms);
+        }
+        if let Some(stage) = &self.stage {
+            put_len_field(&mut out, 8, stage.as_bytes());
+        }
+        if let Some(tx) = &self.tx_hash {
+            put_len_field(&mut out, 9, tx.as_bytes());
+        }
         out
     }
 
@@ -132,12 +186,17 @@ impl SponsorResponse {
         let mut request_id = None;
         let mut status = None;
         let (mut message, mut result, mut code) = (None, None, None);
+        let (mut job_id, mut poll_after_ms, mut stage, mut tx_hash) = (None, None, None, None);
         walk_fields(buf, |field, v| match field {
             1 => request_id = Some(as_string(v)),
             2 => status = Some(as_u64(v)),
             3 => message = Some(as_string(v)),
             4 => result = Some(as_bytes(v)),
             5 => code = Some(as_string(v)),
+            6 => job_id = Some(as_string(v)),
+            7 => poll_after_ms = Some(as_u64(v)),
+            8 => stage = Some(as_string(v)),
+            9 => tx_hash = Some(as_string(v)),
             _ => {}
         })?;
         let status = status.ok_or("missing status")?;
@@ -147,6 +206,10 @@ impl SponsorResponse {
             message,
             result,
             code,
+            job_id,
+            poll_after_ms,
+            stage,
+            tx_hash,
         })
     }
 }
@@ -164,6 +227,8 @@ mod tests {
             action_kind: "k".into(),
             action: vec![0xff],
             scope: Some("s".into()),
+            async_submit: false,
+            query_job_id: None,
         };
         let bytes = req.encode();
         assert_eq!(
@@ -174,6 +239,14 @@ mod tests {
             ]
         );
         assert_eq!(SponsorRequest::decode(&bytes).unwrap(), req);
+        let async_req = SponsorRequest {
+            async_submit: true,
+            query_job_id: Some("job-123".into()),
+            ..req.clone()
+        };
+        assert_eq!(SponsorRequest::decode(&async_req.encode()).unwrap(), async_req);
+        assert_eq!(async_req.job_id(), req.job_id());
+        assert_eq!(req.job_id().len(), 64);
         let bare = SponsorRequest {
             authentication_type: vec![],
             scope: None,
@@ -239,36 +312,42 @@ mod tests {
         let granted = SponsorResponse {
             request_id: "r".into(),
             status: Status::Granted,
-            message: None,
             result: Some(vec![1, 2]),
-            code: None,
+            ..Default::default()
         };
         let refused = SponsorResponse {
             request_id: "r".into(),
             status: Status::Refused,
             message: Some("credential already used: n".into()),
-            result: None,
             code: Some("credential_used".into()),
+            ..Default::default()
         };
         let not_submitted = SponsorResponse {
             request_id: "r".into(),
             status: Status::NotSubmitted,
             message: Some("the payer cannot pay".into()),
-            result: None,
-            code: None,
+            ..Default::default()
         };
         let unconfirmed = SponsorResponse {
             request_id: String::new(),
             status: Status::Unconfirmed,
             message: Some("not on chain".into()),
-            result: None,
-            code: None,
+            ..Default::default()
+        };
+        let accepted = SponsorResponse {
+            request_id: "r".into(),
+            status: Status::Accepted,
+            job_id: Some("job-abc".into()),
+            poll_after_ms: Some(2_000),
+            stage: Some("submitted".into()),
+            tx_hash: Some("deadbeef".into()),
+            ..Default::default()
         };
         assert_eq!(
             granted.encode(),
             vec![0x0A, 0x01, b'r', 0x10, 0x01, 0x22, 0x02, 1, 2]
         );
-        for resp in [granted, refused, not_submitted, unconfirmed] {
+        for resp in [granted, refused, not_submitted, unconfirmed, accepted] {
             assert_eq!(SponsorResponse::decode(&resp.encode()).unwrap(), resp);
         }
         assert_eq!(
